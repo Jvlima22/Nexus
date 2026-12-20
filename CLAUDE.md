@@ -34,7 +34,9 @@ Para minimizar o consumo de tokens e otimizar o custo de contexto em cada mensag
 - `src/components/` - Componentes reutilizáveis de UI (Shadcn)
 - `src/pages/` - Páginas principais (Dashboard, Operações, Configurações)
 - `src/lib/` - Clientes de integração (Supabase, API Obsidian, etc.)
-- `.env` - Chaves de ambiente (Supabase URL/Anon Key, Anthropic API Key)
+- `nexus_engine/` - Núcleo de trading em agentes (regras fixas decidem, Claude só aprova/veta; paper por padrão). Ver `nexus_engine/README.md`
+- `tests/engine/` - Testes do engine (`python -m pytest tests/engine -q`)
+- `.env` - Chaves de ambiente (Supabase URL/Anon Key, Anthropic API Key, MT5_LOGIN/MT5_PASSWORD/MT5_SERVER)
 
 ---
 
@@ -43,6 +45,8 @@ Para minimizar o consumo de tokens e otimizar o custo de contexto em cada mensag
 - **UI Consistente:** Dark mode nativo usando tons de Zinc/Slate. Emerald/Green para lucros e Rose/Red para prejuízos.
 - **Atualização Realtime:** Use as assinaturas em tempo real do Supabase para manter painéis atualizados sem refresh.
 - **Autonomia & Segurança:** O orquestrador deve validar o gerenciamento de risco (ex: limite de 2% de alocação por operação) antes de encaminhar qualquer sinal de compra/venda vindo da IA.
+- **IA como veto, não como gatilho:** no `nexus_engine`, sinais, lote, stop e alvo saem de regra fixa; o Claude só aprova ou veta, e falha fechada.
+- **Credenciais só no ambiente:** nunca como valor padrão no código ou em scripts.
 
 ---
 

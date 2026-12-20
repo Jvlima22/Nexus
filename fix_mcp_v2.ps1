@@ -1,3 +1,12 @@
+# Credenciais do MT5 vêm do ambiente (nunca do repositório):
+#   $env:MT5_LOGIN, $env:MT5_PASSWORD e $env:MT5_SERVER
+if (-not $env:MT5_LOGIN -or -not $env:MT5_PASSWORD) {
+    Write-Host "Defina MT5_LOGIN e MT5_PASSWORD no ambiente antes de rodar este script." -ForegroundColor Red
+    Read-Host "Enter"
+    exit 1
+}
+$mt5Server = if ($env:MT5_SERVER) { $env:MT5_SERVER } else { "MetaQuotes-Demo" }
+
 # Substitui apenas mcpServers no backup original (sem reprocessar JSON inteiro)
 $configPath = "$env:LOCALAPPDATA\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\Claude\claude_desktop_config.json"
 $backup     = "$env:LOCALAPPDATA\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\Claude\claude_desktop_config.backup.json"
@@ -5,17 +14,21 @@ $backup     = "$env:LOCALAPPDATA\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roamin
 # Le o backup original (JSON valido)
 $content = [System.IO.File]::ReadAllText($backup, [System.Text.Encoding]::UTF8)
 
-$mcpBlock = @'
+# ConvertTo-Json escapa aspas, barras e tabs da senha (interpolar direto quebraria o JSON)
+$argsJson = ConvertTo-Json -Compress -InputObject @("--login", "$($env:MT5_LOGIN)", "--password", "$($env:MT5_PASSWORD)", "--server", $mt5Server, "--transport", "stdio")
+
+$mcpBlock = @"
 "mcpServers": {
     "metatrader": {
       "command": "C:\\Users\\TGL Solutions\\AppData\\Roaming\\Python\\Python313\\Scripts\\metatrader-mcp-server.exe",
-      "args": ["--login", "108960873", "--password", "H_3vClCm", "--server", "MetaQuotes-Demo", "--transport", "stdio"]
+      "args": $argsJson
     }
   }
-'@
+"@
 
 # Substitui "mcpServers": {} pelo bloco correto
-$newContent = $content -replace '"mcpServers":\s*\{\}', $mcpBlock
+# .Replace('$','$$'): um "$" na senha não pode virar referência de grupo do -replace
+$newContent = $content -replace '"mcpServers":\s*\{\}', $mcpBlock.Replace('$', '$$')
 
 # Valida
 try {

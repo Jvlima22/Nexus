@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NEXUS Engine — Painel</title>
+<style>
+  :root { --bg:#09090b; --panel:#18181b; --line:#27272a; --text:#e4e4e7; --muted:#a1a1aa;
+          --green:#10b981; --red:#f43f5e; --amber:#f59e0b; --blue:#38bdf8; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.45 ui-sans-serif,system-ui,sans-serif; }
+  header { display:flex; gap:12px; align-items:center; padding:16px 20px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
+  header h1 { font-size:16px; margin:0; letter-spacing:.04em; }
+  .badge { padding:2px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); color:var(--muted); }
+  .badge.paper { color:var(--blue); border-color:var(--blue); }
+  .badge.mt5 { color:var(--red); border-color:var(--red); }
+  main { padding:16px 20px; display:grid; gap:16px; }
+  .row { display:grid; gap:12px; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:12px 14px; }
+  .k { color:var(--muted); font-size:12px; } .v { font-size:20px; font-weight:600; margin-top:2px; }
+  .pos { color:var(--green); } .neg { color:var(--red); }
+  h2 { font-size:13px; color:var(--muted); font-weight:600; margin:0 0 8px; text-transform:uppercase; letter-spacing:.06em; }
+  .agents { display:grid; gap:10px; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); }
+  .agent .name { font-weight:600; display:flex; justify-content:space-between; }
+  .agent .msg { color:var(--muted); font-size:12px; margin-top:4px; min-height:32px; overflow-wrap:anywhere; }
+  .dot { width:8px; height:8px; border-radius:50%; display:inline-block; background:var(--line); margin-right:6px; }
+  .dot.ok { background:var(--green); } .dot.bad { background:var(--red); } .dot.warn { background:var(--amber); }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); }
+  th { color:var(--muted); font-weight:500; }
+  .log { max-height:360px; overflow:auto; font:12px/1.5 ui-monospace,monospace; }
+  .log div { padding:2px 0; border-bottom:1px dashed #1f1f23; overflow-wrap:anywhere; }
+  svg { width:100%; height:120px; }
+  .grid2 { display:grid; gap:16px; grid-template-columns:repeat(auto-fit,minmax(380px,1fr)); }
+  .empty { color:var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>NEXUS ENGINE</h1>
+  <span id="mode" class="badge">—</span>
+  <span id="gate" class="badge">—</span>
+  <span id="updated" class="badge">sem dados</span>
+</header>
+<main>
+  <section class="row" id="kpis"></section>
+  <section class="card"><h2>Agentes</h2><div class="agents" id="agents"></div></section>
+  <section class="grid2">
+    <div class="card"><h2>Curva de capital</h2><svg id="equity" viewBox="0 0 600 120" preserveAspectRatio="none"></svg></div>
+    <div class="card"><h2>Último backtest</h2><div id="backtest" class="empty">nenhum relatório</div></div>
+  </section>
+  <section class="card"><h2>Posições abertas</h2><div id="positions"></div></section>
+  <section class="grid2">
+    <div class="card"><h2>Eventos</h2><div class="log" id="events"></div></div>
+    <div class="card"><h2>Fechadas</h2><div id="closed"></div></div>
+  </section>
+</main>
+<script>
+const LABELS = { scanner:"Scanner", volume:"Volume", signals:"Sinais", news:"Notícias",
+  claude_gate:"Claude Gate", sizer:"Sizer", risk:"Risco", executor:"Executor",
+  stop_guard:"Stop Guard", take_profit:"Take Profit", logger:"Logger" };
+const BAD = ["veto","refused","error","halt","loss"], OK = ["approve","filled","signal","sized","ranked","win","breakeven","trailing","start"];
+const el = (tag, text, cls) => { const e = document.createElement(tag); if (text !== undefined) e.textContent = text; if (cls) e.className = cls; return e; };
+const money = n => (n ?? 0).toLocaleString("pt-BR", {minimumFractionDigits:2, maximumFractionDigits:2});
+
+function table(cols, rows) {
+  if (!rows.length) return el("div", "nada por aqui", "empty");
+  const t = el("table"), h = el("tr");
+  cols.forEach(c => h.appendChild(el("th", c[0])));
+  t.appendChild(h);
+  rows.forEach(r => { const tr = el("tr"); cols.forEach(c => { const v = c[1](r); const td = el("td", v.text ?? v); if (v.cls) td.className = v.cls; tr.appendChild(td); }); t.appendChild(tr); });
+  return t;
+}
+
+function renderBacktest(b) {
+  const box = document.getElementById("backtest");
+  if (!b) return;
+  box.className = ""; box.replaceChildren();
+  const res = b.results;
+  box.appendChild(el("div", b.passed ? "APROVADO" : "REPROVADO", "v " + (b.passed ? "pos" : "neg")));
+  box.appendChild(el("div", b.verdict, "k"));
+  box.appendChild(el("div", `${res.trades} operações · acerto ${(res.win_rate*100).toFixed(1)}% · expectativa ${res.expectancy_r}R · PF ${res.profit_factor ?? "∞"} · DD máx ${res.max_drawdown_pct}%`));
+  box.appendChild(el("div", `${b.period.start.slice(0,10)} → ${b.period.end.slice(0,10)} · ${b.symbols.join(", ")}`, "k"));
+}
+
+function render(payload) {
+  renderBacktest(payload.backtest);  // o relatório aparece mesmo sem o engine ter rodado
+  const states = payload.states || {};
+  const s = states[payload.preferred] || states.paper || states.mt5 || states.backtest;
+  if (!s) return;
+  const mode = document.getElementById("mode");
+  mode.textContent = s.mode === "mt5" ? "MT5 — ORDENS REAIS NA CONTA" : s.mode.toUpperCase();
+  mode.className = "badge " + s.mode;
+  document.getElementById("gate").textContent = s.gate === "claude" ? `Claude gate: ${s.model}` : "Claude gate desligado";
+  document.getElementById("updated").textContent = "atualizado " + new Date(s.updated_at).toLocaleString("pt-BR");
+
+  const r = s.risk || {}, a = s.account || {};
+  const kpis = [["Banca", money(a.balance)], ["Patrimônio", money(a.equity)],
+    ["P&L do dia", money(r.realized_today), r.realized_today >= 0 ? "pos" : "neg"],
+    ["Operações hoje", r.trades_today ?? 0], ["Perdas seguidas", `${r.consecutive_losses ?? 0} / ${r.limits?.max_consecutive_losses ?? "?"}`],
+    ["Posições", `${(s.positions||[]).length} / ${r.limits?.max_positions ?? "?"}`],
+    ["Sinais → aprovados → executados", `${s.counters?.signals ?? 0} → ${s.counters?.approved ?? 0} → ${s.counters?.filled ?? 0}`]];
+  const k = document.getElementById("kpis"); k.replaceChildren();
+  kpis.forEach(([label, val, cls]) => { const c = el("div", undefined, "card"); c.appendChild(el("div", label, "k")); c.appendChild(el("div", String(val), "v " + (cls||""))); k.appendChild(c); });
+
+  const ag = document.getElementById("agents"); ag.replaceChildren();
+  Object.entries(LABELS).forEach(([key, label]) => {
+    const st = (s.agents||{})[key] || {}; const c = el("div", undefined, "card agent");
+    const name = el("div", undefined, "name"); const left = el("span");
+    const dot = el("span", undefined, "dot " + (BAD.includes(st.status) ? "bad" : OK.includes(st.status) ? "ok" : st.status && st.status !== "idle" ? "warn" : ""));
+    left.appendChild(dot); left.appendChild(document.createTextNode(label)); name.appendChild(left);
+    name.appendChild(el("span", st.status || "idle", "k")); c.appendChild(name);
+    c.appendChild(el("div", st.last || "sem atividade", "msg")); ag.appendChild(c);
+  });
+
+  document.getElementById("positions").replaceChildren(table(
+    [["Símbolo", p => p.symbol], ["Lado", p => p.side], ["Lote", p => p.volume], ["Entrada", p => p.entry],
+     ["Stop", p => p.sl], ["Alvo", p => p.tp], ["Risco", p => money(p.risk_amount)]], s.positions || []));
+  document.getElementById("closed").replaceChildren(table(
+    [["Símbolo", t => t.symbol], ["Lado", t => t.side], ["Saída", t => t.reason],
+     ["P&L", t => ({text: money(t.pnl), cls: t.pnl >= 0 ? "pos" : "neg"})], ["R", t => (t.r_multiple ?? 0).toFixed(2)]],
+    (s.closed || []).slice(-15).reverse()));
+
+  const log = document.getElementById("events"); log.replaceChildren();
+  (s.recent || []).slice().reverse().forEach(e => {
+    const d = el("div"); d.appendChild(el("span", e.t.slice(5,16).replace("T"," ") + " ", "k"));
+    d.appendChild(el("span", `[${LABELS[e.agent] || e.agent}] `, BAD.includes(e.kind) ? "neg" : OK.includes(e.kind) ? "pos" : ""));
+    d.appendChild(document.createTextNode(e.msg)); log.appendChild(d);
+  });
+
+  const pts = (s.equity_curve || []).map(p => p[1]); const svg = document.getElementById("equity");
+  if (pts.length > 1) {
+    const min = Math.min(...pts), max = Math.max(...pts), span = (max - min) || 1;
+    const d = pts.map((v, i) => `${(i/(pts.length-1))*600},${115 - ((v-min)/span)*110}`).join(" ");
+    const color = pts[pts.length-1] >= pts[0] ? "var(--green)" : "var(--red)";
+    svg.innerHTML = `<polyline fill="none" stroke="${color}" stroke-width="2" points="${d}"/>`;
+  } else {
+    svg.replaceChildren();  // curva nova (ex.: após reinício) ainda sem pontos suficientes
+  }
+}
+
+async function tick() {
+  try { const r = await fetch("/api/state", {cache:"no-store"}); render(await r.json()); }
+  catch (e) { document.getElementById("updated").textContent = "painel sem conexão com o engine"; }
+}
+tick(); setInterval(tick, 5000);
+</script>
+</body>
+</html>

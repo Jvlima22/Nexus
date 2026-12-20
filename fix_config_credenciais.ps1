@@ -1,3 +1,12 @@
+# Credenciais do MT5 vêm do ambiente (nunca do repositório):
+#   $env:MT5_LOGIN, $env:MT5_PASSWORD e $env:MT5_SERVER
+if (-not $env:MT5_LOGIN -or -not $env:MT5_PASSWORD) {
+    Write-Host "Defina MT5_LOGIN e MT5_PASSWORD no ambiente antes de rodar este script." -ForegroundColor Red
+    Read-Host "Enter"
+    exit 1
+}
+$mt5Server = if ($env:MT5_SERVER) { $env:MT5_SERVER } else { "MetaQuotes-Demo" }
+
 # Localiza e cria/atualiza claude_desktop_config.json com credenciais MT5
 
 $exe = "C:\Users\TGL Solutions\AppData\Roaming\Python\Python313\Scripts\metatrader-mcp-server.exe"
@@ -51,7 +60,7 @@ $config = @{
     mcpServers = @{
         metatrader = @{
             command = $exe
-            args    = @("--login", "108960873", "--password", "H_3vClCm", "--server", "MetaQuotes-Demo", "--transport", "stdio")
+            args    = @("--login", $env:MT5_LOGIN, "--password", $env:MT5_PASSWORD, "--server", $mt5Server, "--transport", "stdio")
         }
     }
 }

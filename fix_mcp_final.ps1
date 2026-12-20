@@ -1,3 +1,12 @@
+# Credenciais do MT5 vêm do ambiente (nunca do repositório):
+#   $env:MT5_LOGIN, $env:MT5_PASSWORD e $env:MT5_SERVER
+if (-not $env:MT5_LOGIN -or -not $env:MT5_PASSWORD) {
+    Write-Host "Defina MT5_LOGIN e MT5_PASSWORD no ambiente antes de rodar este script." -ForegroundColor Red
+    Read-Host "Enter"
+    exit 1
+}
+$mt5Server = if ($env:MT5_SERVER) { $env:MT5_SERVER } else { "MetaQuotes-Demo" }
+
 # Atualiza mcpServers no claude_desktop_config real do Cowork (UWP)
 $configPath = "$env:LOCALAPPDATA\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\Claude\claude_desktop_config.json"
 
@@ -20,7 +29,7 @@ $json = $raw | ConvertFrom-Json
 $json.mcpServers = [PSCustomObject]@{
     metatrader = [PSCustomObject]@{
         command = "C:\Users\TGL Solutions\AppData\Roaming\Python\Python313\Scripts\metatrader-mcp-server.exe"
-        args = @("--login", "108960873", "--password", "H_3vClCm", "--server", "MetaQuotes-Demo", "--transport", "stdio")
+        args = @("--login", $env:MT5_LOGIN, "--password", $env:MT5_PASSWORD, "--server", $mt5Server, "--transport", "stdio")
     }
 }
 

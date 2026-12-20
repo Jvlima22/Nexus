@@ -126,7 +126,9 @@ def enviar_email(resultado: dict) -> bool:
     erro  = resultado.get("erro", "")
     emoji = "✅" if ops else ("⛔" if erro else "📭")
     data  = datetime.now(timezone.utc).strftime("%d/%m/%Y")
-    assunto = f"{emoji} NEXUS Trader — {len(ops)} operação(ões) | {data}"
+    modo  = resultado.get("modo")
+    rotulo = f" [{modo.upper()}]" if modo else ""
+    assunto = f"{emoji} NEXUS Trader{rotulo} — {len(ops)} operação(ões) | {data}"
 
     msg = MIMEMultipart("alternative")
     msg["Subject"] = assunto
