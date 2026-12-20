@@ -42,7 +42,7 @@ def build(cfg: EngineConfig) -> tuple[Engine, Mt5Feed]:
     else:
         broker = PaperBroker(cfg.paper_initial_balance, cfg.commission_per_lot, book_path=cfg.paper_book_path)
 
-    state, pos_meta, paper_bars = RiskState(), {}, {}
+    state, pos_meta, paper_bars, saved = RiskState(), {}, {}, {}
     if cfg.state_path.is_file():
         saved = json.loads(cfg.state_path.read_text(encoding="utf-8"))
         state = RiskState.from_dict(saved.get("risk_state", {}))
@@ -53,6 +53,9 @@ def build(cfg: EngineConfig) -> tuple[Engine, Mt5Feed]:
     sink = SupabaseSink.from_env(cfg.mode, cfg.magic)
     engine = Engine(cfg, broker, journal, state=state, pos_meta=pos_meta, sink=sink)
     engine.paper_bars = paper_bars
+    if saved:
+        engine.pending_closes = {k: datetime.fromisoformat(v)
+                                 for k, v in saved.get("pending_closes", {}).items()}
     return engine, feed
 
 

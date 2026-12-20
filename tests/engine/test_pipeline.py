@@ -353,3 +353,37 @@ def test_run_once_failure_returns_nonzero(tmp_path, monkeypatch):
     monkeypatch.setattr(live, "fetch_market", lambda *a: (_ for _ in ()).throw(RuntimeError("x")))
     rc = cmd_run(SimpleNamespace(once=True), EngineConfig(mode="paper", gate="off", runtime_dir=tmp_path))
     assert rc == 1
+
+
+def test_entries_wait_until_stop_guard_close_is_in_history(cfg):
+    from nexus_engine.engine import Engine, MarketView
+
+    class Delayed(PaperBroker):
+        hide = True
+
+        def closed_trades(self):
+            return [] if self.hide else super().closed_trades()
+
+    c = replace(cfg, symbols=["EURUSD"])
+    b = Delayed(10_000)
+    h1 = make_series(400, drift=0.0004, vol=0.0008, seed=3)
+    h1 = h1[:-1] + [replace(h1[-1], volume=5000)]
+    last = h1[-1].close
+    b.set_price("EURUSD", last, h1[-1].time)
+    b.set_price("GBPUSD", 1.27, h1[-1].time)
+    g = Signal(id="g", symbol="GBPUSD", side="BUY", entry=1.27, sl=1.268, tp=1.2724, time=h1[-1].time)
+    b.submit(OrderIntent(g, 0.1, 20.0, gate=GateDecision(True, "ok", "off")))
+    e = Engine(c, b, Journal(None))
+    e.positions_mgr.manage = lambda positions, *a: [b.close(p.id, "stop_guard") for p in positions]
+    view = MarketView(h4=resample(h1, 4), h1=h1, spec=spec_for("EURUSD"), bid=last, ask=last + 0.00012)
+    now = h1[-1].time + timedelta(hours=1)
+
+    e.cycle(now, {"EURUSD": view})  # fechou, mas o histórico ainda não mostra
+    assert b.positions() == []
+    assert len(e.pending_closes) == 1
+
+    b.hide = False
+    e.positions_mgr.manage = lambda *a: None
+    e.cycle(now + timedelta(minutes=1), {"EURUSD": view})
+    assert e.pending_closes == {} and e.state.realized_today != 0
+    assert [p.symbol for p in b.positions()] == ["EURUSD"]

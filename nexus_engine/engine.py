@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from .agents.claude_gate import ClaudeGate
@@ -61,6 +61,8 @@ class Engine:
         self.positions_mgr = PositionManager(cfg, broker, journal)
         self.equity_curve: list[tuple[str, float]] = []
         self.paper_bars: dict[str, datetime] = {}  # marca d'água de candles do paper ao vivo
+        # posições que sumiram das abertas mas ainda não apareceram no histórico (id -> quando sumiu)
+        self.pending_closes: dict[str, datetime] = {}
         self.counters = {"cycles": 0, "signals": 0, "gate_calls": 0, "approved": 0, "vetoed": 0, "filled": 0}
 
     # ── ciclo ───────────────────────────────────────────────────────────────
@@ -69,11 +71,13 @@ class Engine:
         self._sync_closed(now=now, account=self.broker.account())
 
         positions = self._positions()
+        before = {p.id for p in positions}
         self.positions_mgr.manage(positions, {s: m.h1 for s, m in market.items()},
                                   {s: m.spec for s, m in market.items()})
         self._sync_closed()  # fechamentos feitos pelo Stop Guard entram antes de qualquer entrada
         account = self.broker.account()
         positions = self._positions()
+        self._track_pending_closes(now, before - {p.id for p in positions})
         if self.sink:
             self.sink.on_account(account)
         self.equity_curve.append((now.isoformat(), account.equity))
@@ -83,6 +87,11 @@ class Engine:
             self.journal.event("scanner", "idle", "mercado fechado (fim de semana)")
             return self._summary()
         if len(positions) >= self.cfg.max_positions:
+            return self._summary()
+        if self.pending_closes:
+            self.journal.event("risk", "wait_close",
+                               "entradas pausadas: fechamento ainda não apareceu no histórico da corretora",
+                               positions=sorted(self.pending_closes))
             return self._summary()
 
         ranked = self.scanner.rank({s: (m.h4, m.h1) for s, m in market.items()},
@@ -194,6 +203,22 @@ class Engine:
         for t in todays:
             self._record(t)
 
+    PENDING_CLOSE_TIMEOUT = timedelta(minutes=30)
+
+    def _track_pending_closes(self, now: datetime, vanished: set[str]) -> None:
+        """Bloqueia entradas enquanto um fechamento não estiver contabilizado no risco do dia."""
+        for pid in vanished:
+            if pid not in self.state.seen_closed:
+                self.pending_closes.setdefault(pid, now)
+        for pid, since in list(self.pending_closes.items()):
+            if pid in self.state.seen_closed:
+                del self.pending_closes[pid]
+            elif now - since > self.PENDING_CLOSE_TIMEOUT:
+                del self.pending_closes[pid]
+                self.journal.event("risk", "error",
+                                   f"posição {pid} fechada sem registro no histórico após 30 min; "
+                                   "o resultado dela não entrou no limite diário", position_id=pid)
+
     def _record(self, t) -> None:
         meta = self.pos_meta.pop(t.position_id, None)
         if meta and not t.r_multiple and meta.get("risk_amount"):
@@ -240,6 +265,7 @@ class Engine:
         snap["pos_meta"] = self.pos_meta
         snap["risk_state"] = self.state.to_dict()
         snap["paper_bars"] = {k: v.isoformat() for k, v in self.paper_bars.items()}
+        snap["pending_closes"] = {k: v.isoformat() for k, v in self.pending_closes.items()}
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(snap, ensure_ascii=False, indent=1), encoding="utf-8")
         tmp.replace(path)
