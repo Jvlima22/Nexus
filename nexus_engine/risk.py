@@ -188,7 +188,9 @@ class RiskLimits:
 
         # Trava diária e sequência de perdas
         start = state.day_start_balance or account.balance
-        day_loss = state.realized_today + min(floating_pnl, 0.0)
+        # o saldo também conta: saídas parciais e custos entram antes do fechamento total
+        realized = min(state.realized_today, account.balance - start) if state.day_start_balance else state.realized_today
+        day_loss = realized + min(floating_pnl, 0.0)
         if day_loss <= -start * cfg.daily_loss_cap_pct:
             v.append(Violation("DAILY_LOSS_HALT",
                                f"perda do dia {day_loss:.2f} atingiu {cfg.daily_loss_cap_pct:.0%} de {start:.2f}"))

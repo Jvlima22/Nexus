@@ -387,3 +387,51 @@ def test_entries_wait_until_stop_guard_close_is_in_history(cfg):
     e.cycle(now + timedelta(minutes=1), {"EURUSD": view})
     assert e.pending_closes == {} and e.state.realized_today != 0
     assert [p.symbol for p in b.positions()] == ["EURUSD"]
+
+
+def test_mt5_refuses_when_price_worsens_after_risk_check(tmp_path):
+    cfg = EngineConfig(mode="mt5", gate="off", runtime_dir=tmp_path)
+    fake = FakeMt5()
+    fake.symbol_info = lambda s: SimpleNamespace(point=0.00001)
+    broker = Mt5Broker(cfg, Mt5Session(cfg, mt5=fake))
+    s = Signal(id="s", symbol="EURUSD", side="BUY", entry=1.1, sl=1.098, tp=1.103, time=datetime.now(timezone.utc))
+    with pytest.raises(BrokerError, match="piorou"):
+        broker.submit(OrderIntent(s, 0.1, 20.0, limit_price=1.1000))  # ask agora 1.1001
+    assert fake.sent == []
+    broker.submit(OrderIntent(s, 0.1, 20.0, limit_price=1.10015))
+    assert fake.sent[-1]["deviation"] == 5  # nunca executa acima de 1.10015
+
+
+def test_paper_keeps_commission_charged_at_open(tmp_path):
+    book = tmp_path / "book.json"
+    b = PaperBroker(10_000, commission_per_lot=7.0, book_path=book)
+    b.set_price("EURUSD", 1.1)
+    s = Signal(id="s", symbol="EURUSD", side="BUY", entry=1.1, sl=1.098, tp=1.103, time=datetime.now(timezone.utc))
+    p = b.submit(OrderIntent(s, 1.0, 200.0, gate=GateDecision(True, "ok", "off")))
+    b2 = PaperBroker(10_000, commission_per_lot=0.0, book_path=book)  # configuração mudou
+    b2.set_price("EURUSD", 1.1)
+    t = b2.close(p.id)
+    gross = b2._pnl(p, t.exit)
+    assert t.pnl == round(gross - 7.0, 2)
+    assert b2.balance == pytest.approx(10_000 - 7.0 + gross)
+
+
+def test_paper_ignores_tick_value_from_non_usd_terminal(tmp_path):
+    from nexus_engine.execution.mt5 import Mt5Feed
+    from nexus_engine.live import fetch_market
+
+    class Feed(Mt5Feed):
+        def __init__(self, ccy):
+            self.ccy = ccy
+        def account_currency(self):
+            return self.ccy
+        def candles(self, sym, tf, n):
+            return make_series(n)
+        def spec(self, sym):
+            return replace(spec_for(sym), tick_value=5.4)
+        def quote(self, sym):
+            return 1.1, 1.1001
+
+    cfg = EngineConfig(mode="paper", gate="off", runtime_dir=tmp_path, symbols=["EURUSD"])
+    assert fetch_market(cfg, Feed("BRL"))["EURUSD"].spec.tick_value is None
+    assert fetch_market(cfg, Feed("USD"))["EURUSD"].spec.tick_value == 5.4

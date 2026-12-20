@@ -13,6 +13,7 @@ import logging
 import os
 import sys
 import time
+from dataclasses import replace
 from datetime import datetime, timezone
 
 from .config import REPO_ROOT, EngineConfig
@@ -61,11 +62,21 @@ def build(cfg: EngineConfig) -> tuple[Engine, Mt5Feed]:
 
 def fetch_market(cfg: EngineConfig, feed: Mt5Feed, journal: Journal | None = None) -> dict[str, MarketView]:
     market, failures = {}, []
+    # O paper é em USD. O tick_value do MT5 vem na moeda da conta do terminal: só
+    # serve ao paper se ela for USD; senão o paper usa a tabela aproximada.
+    keep_tick_value = cfg.mode != "paper"
+    if not keep_tick_value:
+        try:
+            keep_tick_value = feed.account_currency().upper() == "USD"
+        except (BrokerError, AttributeError):
+            keep_tick_value = False
     for sym in cfg.symbols:
         try:
             h1 = feed.candles(sym, "H1", 300)
             h4 = feed.candles(sym, "H4", 120)
             spec = feed.spec(sym)
+            if not keep_tick_value:
+                spec = replace(spec, tick_value=None)
             bid, ask = feed.quote(sym)
         except BrokerError as exc:
             failures.append(f"{sym}: {exc}")

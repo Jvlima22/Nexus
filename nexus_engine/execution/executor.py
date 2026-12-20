@@ -40,6 +40,7 @@ class Executor:
         # risco no preço real de execução (nunca menor que o calculado no sinal)
         risk_now = round(loss_per_lot(spec, exec_price, s.sl, prices) * intent.volume, 2)
         intent.risk_amount = max(intent.risk_amount, risk_now)
+        intent.limit_price = exec_price  # a corretora não pode executar pior que isto
 
         violations = extra + self.limits.check(
             intent, spec, account, positions, state,

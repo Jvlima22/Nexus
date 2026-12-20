@@ -105,8 +105,9 @@ class PaperBroker:
             id=f"P{self._seq:05d}", symbol=s.symbol, side=s.side, volume=intent.volume,
             entry=entry, sl=s.sl, tp=s.tp, opened_at=self.now, initial_sl=s.sl,
             signal_id=s.id, risk_amount=intent.risk_amount,
+            commission=round(self.commission_per_lot * intent.volume, 2),
         )
-        self.balance -= self.commission_per_lot * intent.volume
+        self.balance -= pos.commission
         self._positions[pos.id] = pos
         self._save()
         return pos
@@ -174,7 +175,7 @@ class PaperBroker:
     def _close(self, pos: Position, price: float, reason: str) -> ClosedTrade:
         gross = self._pnl(pos, price)
         self.balance += gross  # a comissão já saiu do saldo na abertura
-        pnl = round(gross - self.commission_per_lot * pos.volume, 2)  # resultado líquido registrado
+        pnl = round(gross - pos.commission, 2)  # líquido da comissão cobrada na abertura
         risk = pos.risk_amount or 0.0
         trade = ClosedTrade(
             position_id=pos.id, symbol=pos.symbol, side=pos.side, volume=pos.volume,

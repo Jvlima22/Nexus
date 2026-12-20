@@ -90,6 +90,11 @@ class Mt5Feed:
             tick_value=float(info.trade_tick_value),
         )
 
+    def account_currency(self) -> str:
+        self.s.connect()
+        info = self.s.mt5.account_info()
+        return str(getattr(info, "currency", "") or "") if info is not None else ""
+
     def quote(self, symbol: str) -> tuple[float, float]:
         self.s.connect()
         tick = self.s.mt5.symbol_info_tick(symbol)
@@ -164,12 +169,21 @@ class Mt5Broker:
             raise BrokerError("ordem sem SL/TP recusada")
         bid, ask = self.quote(s.symbol)
         price = ask if s.side == "BUY" else bid
+        deviation = 20
+        if intent.limit_price is not None:
+            # o risco foi aprovado no preço `limit_price`: nada pior que isso é enviado
+            worse = (price - intent.limit_price) * (1 if s.side == "BUY" else -1)
+            if worse > 1e-9:
+                raise BrokerError(f"preço piorou de {intent.limit_price} para {price} antes do envio")
+            info = mt5.symbol_info(s.symbol)
+            point = float(getattr(info, "point", 0) or 0) if info is not None else 0.0
+            deviation = int(-worse / point + 1e-9) if point > 0 else 0
         order_type = mt5.ORDER_TYPE_BUY if s.side == "BUY" else mt5.ORDER_TYPE_SELL
         last = None
         for filling in (mt5.ORDER_FILLING_IOC, mt5.ORDER_FILLING_FOK):
             req = {
                 "action": mt5.TRADE_ACTION_DEAL, "symbol": s.symbol, "volume": intent.volume,
-                "type": order_type, "price": price, "sl": s.sl, "tp": s.tp, "deviation": 20,
+                "type": order_type, "price": price, "sl": s.sl, "tp": s.tp, "deviation": deviation,
                 "magic": self.cfg.magic, "comment": s.id[:31], "type_time": mt5.ORDER_TIME_GTC,
                 "type_filling": filling,
             }

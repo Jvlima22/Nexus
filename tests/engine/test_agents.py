@@ -12,7 +12,7 @@ from nexus_engine.execution.broker import PaperBroker
 from nexus_engine.journal import Journal
 from nexus_engine.models import Candle, Position, Signal
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 
 # ── sinais ──────────────────────────────────────────────────────────────────
@@ -255,3 +255,13 @@ def test_tick_value_drives_sizing_and_pnl():
     # 1 JPY de distância = 1000 ticks * 0.65 = 650 por lote, sem tabela de câmbio
     assert abs(loss_per_lot(spec, 160.0, 159.0) - 650.0) < 1e-6
     assert loss_per_lot(replace(spec, tick_value=0.0), 160.0, 159.0) == 0.0  # sem tick → sizer recusa
+
+
+def test_news_age_boundary(cfg):
+    at = lambda h: f"<item><title>Euro {h}h</title><pubDate>{(NEWS_NOW - timedelta(hours=h)).strftime('%a, %d %b %Y %H:%M:%S GMT')}</pubDate></item>"
+    feed = ("<rss><channel>" + at(12) + "<item><title>Euro velho</title><pubDate>"
+            + (NEWS_NOW - timedelta(hours=12, seconds=1)).strftime('%a, %d %b %Y %H:%M:%S GMT')
+            + "</pubDate></item></channel></rss>").encode()
+    agent = NewsAgent(replace(cfg, news_rss=["http://feed"], news_max_age_h=12),
+                      fetch=lambda url: feed, clock=lambda: NEWS_NOW)
+    assert [h.title for h in agent.headlines_for("EURUSD")] == ["Euro 12h"]

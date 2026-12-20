@@ -118,3 +118,12 @@ def test_margin_level(cfg):
     assert "MARGIN_LOW" in codes(_check(cfg, OrderIntent(sig(), 0.5, 100.0), account=acc))
     acc = replace(acc, margin_level=0.0)  # MT5 sem posição reporta 0
     assert "MARGIN_LOW" not in codes(_check(cfg, OrderIntent(sig(), 0.5, 100.0), account=acc))
+
+
+def test_daily_halt_counts_balance_drop_before_position_closes(cfg):
+    # saída parcial feita no terminal: o saldo caiu, mas a posição segue aberta
+    st = RiskState(day=T0.date(), day_start_balance=10_000, realized_today=0.0)
+    acc = Account(balance=9_590, equity=9_590, currency="USD")
+    intent = OrderIntent(sig(), 0.1, 20.0, gate=GateDecision(True, "ok", "off"))
+    v = RiskLimits(cfg).check(intent, spec_for("EURUSD"), acc, [], st, require_gate=False)
+    assert "DAILY_LOSS_HALT" in codes(v)

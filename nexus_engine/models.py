@@ -93,6 +93,8 @@ class OrderIntent:
     volume: float
     risk_amount: float  # perda em moeda da conta se o SL for atingido
     gate: GateDecision | None = None
+    # pior preço aceito no envio (fixado pelo executor ao recalcular o risco)
+    limit_price: float | None = None
 
 
 @dataclass
@@ -108,6 +110,7 @@ class Position:
     initial_sl: float
     signal_id: str = ""
     risk_amount: float = 0.0
+    commission: float = 0.0  # comissão debitada na abertura (paper)
 
     @property
     def direction(self) -> int:
