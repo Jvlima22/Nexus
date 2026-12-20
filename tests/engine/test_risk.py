@@ -127,3 +127,16 @@ def test_daily_halt_counts_balance_drop_before_position_closes(cfg):
     intent = OrderIntent(sig(), 0.1, 20.0, gate=GateDecision(True, "ok", "off"))
     v = RiskLimits(cfg).check(intent, spec_for("EURUSD"), acc, [], st, require_gate=False)
     assert "DAILY_LOSS_HALT" in codes(v)
+
+
+def test_late_loss_from_yesterday_respects_streak_policy():
+    from datetime import timedelta
+    from nexus_engine.models import ClosedTrade
+    today = (T0 + timedelta(days=1)).date()
+    late = ClosedTrade("old", "EURUSD", "BUY", 0.1, 1.1, 1.09, T0, T0 + timedelta(hours=20), -50.0, "sl")
+    daily = RiskState(day=today, day_start_balance=10_000)
+    assert daily.record(late, daily_streak=True)
+    assert daily.consecutive_losses == 0 and daily.realized_today == 0  # descoberta depois da virada
+    manual = RiskState(day=today, day_start_balance=10_000)
+    manual.record(late, daily_streak=False)
+    assert manual.consecutive_losses == 1 and manual.realized_today == 0

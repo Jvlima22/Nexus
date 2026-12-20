@@ -223,7 +223,7 @@ class Engine:
         meta = self.pos_meta.pop(t.position_id, None)
         if meta and not t.r_multiple and meta.get("risk_amount"):
             t.r_multiple = round(t.pnl / meta["risk_amount"], 3)
-        if self.state.record(t):
+        if self.state.record(t, daily_streak=self.cfg.streak_reset == "daily"):
             if self.sink:
                 self.sink.on_close(t)
             kind = "win" if t.pnl > 0 else "loss" if t.pnl < 0 else "flat"

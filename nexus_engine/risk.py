@@ -63,14 +63,20 @@ class RiskState:
             return True
         return False
 
-    def record(self, trade: ClosedTrade) -> bool:
-        """Contabiliza um fechamento uma única vez. True se era novo."""
+    def record(self, trade: ClosedTrade, daily_streak: bool = False) -> bool:
+        """Contabiliza um fechamento uma única vez. True se era novo.
+
+        Com `daily_streak`, um fechamento de dia anterior descoberto depois da
+        virada não entra na sequência de perdas de hoje (que já foi zerada).
+        """
         if trade.position_id in self.seen_closed:
             return False
         self.seen_closed.add(trade.position_id)
         if self.day is None or trade.closed_at.date() == self.day:
             self.realized_today += trade.pnl
             self.trades_today += 1
+        if daily_streak and self.day is not None and trade.closed_at.date() < self.day:
+            return True
         if trade.pnl < 0:
             self.consecutive_losses += 1
         elif trade.pnl > 0:
