@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import sys
 import time
 from datetime import datetime, timezone
 
-from .config import EngineConfig
+from .config import REPO_ROOT, EngineConfig
 from .engine import Engine, MarketView
 from .execution.broker import BrokerError, PaperBroker
 from .execution.mt5 import Mt5Broker, Mt5Feed, Mt5Session
@@ -40,19 +42,22 @@ def build(cfg: EngineConfig) -> tuple[Engine, Mt5Feed]:
     else:
         broker = PaperBroker(cfg.paper_initial_balance, cfg.commission_per_lot, book_path=cfg.paper_book_path)
 
-    state, pos_meta = RiskState(), {}
+    state, pos_meta, paper_bars = RiskState(), {}, {}
     if cfg.state_path.is_file():
         saved = json.loads(cfg.state_path.read_text(encoding="utf-8"))
         state = RiskState.from_dict(saved.get("risk_state", {}))
         pos_meta = saved.get("pos_meta", {})
+        paper_bars = {k: datetime.fromisoformat(v) for k, v in saved.get("paper_bars", {}).items()}
     journal = Journal(cfg.journal_path)
     journal.event("logger", "start", f"engine iniciado em modo {cfg.mode} (gate {cfg.gate})")
     sink = SupabaseSink.from_env(cfg.mode, cfg.magic)
-    return Engine(cfg, broker, journal, state=state, pos_meta=pos_meta, sink=sink), feed
+    engine = Engine(cfg, broker, journal, state=state, pos_meta=pos_meta, sink=sink)
+    engine.paper_bars = paper_bars
+    return engine, feed
 
 
-def fetch_market(cfg: EngineConfig, feed: Mt5Feed) -> dict[str, MarketView]:
-    market = {}
+def fetch_market(cfg: EngineConfig, feed: Mt5Feed, journal: Journal | None = None) -> dict[str, MarketView]:
+    market, failures = {}, []
     for sym in cfg.symbols:
         try:
             h1 = feed.candles(sym, "H1", 300)
@@ -60,48 +65,83 @@ def fetch_market(cfg: EngineConfig, feed: Mt5Feed) -> dict[str, MarketView]:
             spec = feed.spec(sym)
             bid, ask = feed.quote(sym)
         except BrokerError as exc:
-            logger.warning("%s fora do ciclo: %s", sym, exc)
+            failures.append(f"{sym}: {exc}")
             continue
         if len(h1) >= 50 and len(h4) >= 55:
             market[sym] = MarketView(h4=h4, h1=h1, spec=spec, bid=bid, ask=ask)
+    if failures and journal is not None:
+        journal.event("scanner", "error", f"{len(failures)} símbolo(s) sem dados do MT5: {failures[0]}",
+                      failures=failures)
     return market
 
 
 def _update_paper(broker: PaperBroker, market: dict[str, MarketView], last_bar: dict[str, datetime],
                   now: datetime) -> None:
+    """Atualiza stops/alvos do paper. Repõe os candles perdidos enquanto o engine
+    esteve parado (marca d'água persistida), para posições restauradas do disco."""
     for sym, view in market.items():
         broker.set_spec(view.spec)
         seen = last_bar.get(sym)
+        if seen is None:
+            opened = [p.opened_at for p in broker.positions() if p.symbol == sym]
+            seen = min(opened) if opened else view.h1[-1].time
         for c in view.h1:
-            if seen is None or c.time > seen:
-                if seen is not None:
-                    broker.on_bar(sym, c)
-                last_bar[sym] = c.time
+            if c.time > seen:
+                broker.on_bar(sym, c)  # on_bar ignora candles anteriores à abertura da posição
+        last_bar[sym] = max(seen, view.h1[-1].time)
         tick = Candle(time=now, open=view.bid, high=view.bid, low=view.bid, close=view.bid)
         broker.on_bar(sym, tick)
         broker.set_price(sym, view.bid, now)
 
 
 def run(cfg: EngineConfig, once: bool = False) -> None:
+    """Laço ao vivo. Com `once`, roda um ciclo e levanta a exceção se ele falhar
+    (o agendador do Windows vê o código de saída e tenta de novo)."""
     engine, feed = build(cfg)
     last_cycle_bar: datetime | None = None
-    paper_bars: dict[str, datetime] = {}
     while True:
         now = datetime.now(timezone.utc)
         try:
-            market = fetch_market(cfg, feed)
+            market = fetch_market(cfg, feed, engine.journal)
             if isinstance(engine.broker, PaperBroker):
-                _update_paper(engine.broker, market, paper_bars, now)
+                _update_paper(engine.broker, market, engine.paper_bars, now)
             newest = max((v.h1[-1].time for v in market.values()), default=None)
+            if once and newest is None:
+                raise BrokerError("nenhum símbolo com dados do MT5")
             if newest and (once or newest != last_cycle_bar):
                 summary = engine.cycle(now, market)
                 last_cycle_bar = newest
                 logger.info("ciclo do candle %s: %s", newest.isoformat(), summary)
             engine.write_snapshot(cfg.state_path)
-        except Exception as exc:  # noqa: BLE001 — o laço não morre por um ciclo ruim
+            notify_daily(cfg, engine, now)
+        except Exception as exc:  # noqa: BLE001 — o laço contínuo não morre por um ciclo ruim
             engine.journal.event("logger", "error", f"ciclo falhou: {type(exc).__name__}: {exc}")
             logger.exception("ciclo falhou")
+            if once:
+                raise
         if once:
             return
         time.sleep(cfg.poll_interval_s)
 
+
+def notify_daily(cfg: EngineConfig, engine: Engine, now: datetime) -> None:
+    """E-mail diário (mesmo do bot antigo, via nexus_notifier) a partir das 22h UTC,
+    uma vez por dia, só se GMAIL_APP_PASS estiver configurado. Falha não para o robô."""
+    if not os.environ.get("GMAIL_APP_PASS") or now.hour < 22:
+        return
+    marker = cfg.runtime_dir / f"email-{cfg.mode}-{now.date().isoformat()}.sent"
+    if marker.exists():
+        return
+    try:
+        sys.path.insert(0, str(REPO_ROOT))
+        from nexus_notifier import enviar_email  # noqa: PLC0415 — opcional, fica na raiz
+
+        acc = engine.broker.account()
+        ops = [{"symbol": p.symbol, "side": p.side, "lots": p.volume, "entry": p.entry, "sl": p.sl,
+                "tp": p.tp, "rr": round(abs(p.tp - p.entry) / abs(p.entry - p.initial_sl), 2)
+                if p.entry != p.initial_sl else 0, "ticket": p.id} for p in engine.broker.positions()]
+        if enviar_email({"data": now.isoformat(), "saldo": acc.balance, "equity": acc.equity,
+                         "operacoes": ops, "ignorados": [], "modo": cfg.mode}):
+            marker.write_text("ok", encoding="utf-8")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("e-mail diário falhou: %s", exc)

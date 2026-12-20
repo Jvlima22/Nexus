@@ -14,17 +14,21 @@ $backup     = "$env:LOCALAPPDATA\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roamin
 # Le o backup original (JSON valido)
 $content = [System.IO.File]::ReadAllText($backup, [System.Text.Encoding]::UTF8)
 
+# ConvertTo-Json escapa aspas, barras e tabs da senha (interpolar direto quebraria o JSON)
+$argsJson = ConvertTo-Json -Compress -InputObject @("--login", "$($env:MT5_LOGIN)", "--password", "$($env:MT5_PASSWORD)", "--server", $mt5Server, "--transport", "stdio")
+
 $mcpBlock = @"
 "mcpServers": {
     "metatrader": {
       "command": "C:\\Users\\TGL Solutions\\AppData\\Roaming\\Python\\Python313\\Scripts\\metatrader-mcp-server.exe",
-      "args": ["--login", "$($env:MT5_LOGIN)", "--password", "$($env:MT5_PASSWORD)", "--server", "$mt5Server", "--transport", "stdio"]
+      "args": $argsJson
     }
   }
 "@
 
 # Substitui "mcpServers": {} pelo bloco correto
-$newContent = $content -replace '"mcpServers":\s*\{\}', $mcpBlock
+# .Replace('$','$$'): um "$" na senha não pode virar referência de grupo do -replace
+$newContent = $content -replace '"mcpServers":\s*\{\}', $mcpBlock.Replace('$', '$$')
 
 # Valida
 try {

@@ -48,9 +48,22 @@ def usd_per_unit(ccy: str, prices: dict[str, float] | None = None) -> float:
 
 
 def loss_per_lot(spec: SymbolSpec, entry: float, sl: float, prices: dict[str, float] | None = None) -> float:
-    """Perda (USD) de 1 lote se o preço for de `entry` até `sl`."""
-    quote_amount = abs(entry - sl) * spec.contract_size
-    return quote_amount * usd_per_unit(spec.quote, prices)
+    """Perda de 1 lote, na moeda da conta, se o preço for de `entry` até `sl`.
+
+    Com `spec.tick_value` (vindo do MT5) usa o valor real do tick na moeda da
+    conta. Sem ele (backtest/paper com specs aproximadas), converte para USD pela
+    tabela de câmbio — só serve para simulação.
+    """
+    return price_move_value(spec, abs(entry - sl), prices)
+
+
+def price_move_value(spec: SymbolSpec, distance: float, prices: dict[str, float] | None = None) -> float:
+    """Valor (moeda da conta) de um movimento de `distance` no preço, para 1 lote."""
+    if spec.tick_value is not None:
+        if spec.tick_size <= 0 or spec.tick_value <= 0:
+            return 0.0
+        return distance / spec.tick_size * spec.tick_value
+    return distance * spec.contract_size * usd_per_unit(spec.quote, prices)
 
 
 # ── CSV ─────────────────────────────────────────────────────────────────────

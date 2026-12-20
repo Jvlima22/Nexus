@@ -26,21 +26,23 @@ class PositionManager:
     def manage(self, positions: list[Position], h1_by_symbol: dict[str, list[Candle]],
                specs: dict[str, SymbolSpec]) -> None:
         for pos in positions:
-            spec = specs.get(pos.symbol) or self.broker.spec(pos.symbol)
-            if not self._guard_stop(pos):
-                continue
+            # Uma falha numa posição não pode deixar as outras sem gestão neste ciclo.
             try:
-                bid, ask = self.broker.quote(pos.symbol)
-            except BrokerError:
-                continue
-            price = bid if pos.side == "BUY" else ask
-            new_sl = self.next_stop(pos, price, h1_by_symbol.get(pos.symbol, []), spec)
-            if new_sl is not None:
-                try:
-                    self.broker.modify_sl(pos.id, new_sl)
-                    pos.sl = new_sl
-                except BrokerError as exc:
-                    self.journal.event("stop_guard", "error", f"{pos.symbol}: {exc}", position_id=pos.id)
+                self._manage_one(pos, h1_by_symbol.get(pos.symbol, []), specs)
+            except BrokerError as exc:
+                self.journal.event("stop_guard", "error", f"{pos.symbol}: {exc} (tenta de novo no próximo ciclo)",
+                                   position_id=pos.id)
+
+    def _manage_one(self, pos: Position, h1: list[Candle], specs: dict[str, SymbolSpec]) -> None:
+        spec = specs.get(pos.symbol) or self.broker.spec(pos.symbol)
+        if not self._guard_stop(pos):
+            return
+        bid, ask = self.broker.quote(pos.symbol)
+        price = bid if pos.side == "BUY" else ask
+        new_sl = self.next_stop(pos, price, h1, spec)
+        if new_sl is not None:
+            self.broker.modify_sl(pos.id, new_sl)
+            pos.sl = new_sl
 
     def next_stop(self, pos: Position, price: float, h1: list[Candle], spec: SymbolSpec) -> float | None:
         """Novo stop (só se melhorar), ou None. Puro — testável sem corretora."""

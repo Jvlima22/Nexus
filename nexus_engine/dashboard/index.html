@@ -72,7 +72,19 @@ function table(cols, rows) {
   return t;
 }
 
+function renderBacktest(b) {
+  const box = document.getElementById("backtest");
+  if (!b) return;
+  box.className = ""; box.replaceChildren();
+  const res = b.results;
+  box.appendChild(el("div", b.passed ? "APROVADO" : "REPROVADO", "v " + (b.passed ? "pos" : "neg")));
+  box.appendChild(el("div", b.verdict, "k"));
+  box.appendChild(el("div", `${res.trades} operações · acerto ${(res.win_rate*100).toFixed(1)}% · expectativa ${res.expectancy_r}R · PF ${res.profit_factor ?? "∞"} · DD máx ${res.max_drawdown_pct}%`));
+  box.appendChild(el("div", `${b.period.start.slice(0,10)} → ${b.period.end.slice(0,10)} · ${b.symbols.join(", ")}`, "k"));
+}
+
 function render(payload) {
+  renderBacktest(payload.backtest);  // o relatório aparece mesmo sem o engine ter rodado
   const states = payload.states || {};
   const s = states[payload.preferred] || states.paper || states.mt5 || states.backtest;
   if (!s) return;
@@ -122,16 +134,8 @@ function render(payload) {
     const d = pts.map((v, i) => `${(i/(pts.length-1))*600},${115 - ((v-min)/span)*110}`).join(" ");
     const color = pts[pts.length-1] >= pts[0] ? "var(--green)" : "var(--red)";
     svg.innerHTML = `<polyline fill="none" stroke="${color}" stroke-width="2" points="${d}"/>`;
-  }
-
-  const b = payload.backtest, box = document.getElementById("backtest");
-  if (b) {
-    box.className = ""; box.replaceChildren();
-    const res = b.results;
-    box.appendChild(el("div", b.passed ? "APROVADO" : "REPROVADO", "v " + (b.passed ? "pos" : "neg")));
-    box.appendChild(el("div", b.verdict, "k"));
-    box.appendChild(el("div", `${res.trades} operações · acerto ${(res.win_rate*100).toFixed(1)}% · expectativa ${res.expectancy_r}R · PF ${res.profit_factor ?? "∞"} · DD máx ${res.max_drawdown_pct}%`));
-    box.appendChild(el("div", `${b.period.start.slice(0,10)} → ${b.period.end.slice(0,10)} · ${b.symbols.join(", ")}`, "k"));
+  } else {
+    svg.replaceChildren();  // curva nova (ex.: após reinício) ainda sem pontos suficientes
   }
 }
 

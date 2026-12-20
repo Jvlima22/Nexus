@@ -111,7 +111,7 @@ class SizerAgent:
              prices: dict[str, float] | None = None) -> tuple[float, float, str]:
         per_lot = loss_per_lot(spec, signal.entry, signal.sl, prices)
         if per_lot <= 0:
-            return 0.0, 0.0, "distância de stop zero"
+            return 0.0, 0.0, "sem valor de tick do símbolo ou distância de stop zero"
         budget = balance * self.cfg.risk_per_trade_pct
         raw = budget / per_lot
         steps = math.floor(raw / spec.volume_step + EPS)

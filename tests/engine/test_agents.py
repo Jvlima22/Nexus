@@ -12,6 +12,7 @@ from nexus_engine.execution.broker import PaperBroker
 from nexus_engine.journal import Journal
 from nexus_engine.models import Candle, Position, Signal
 from dataclasses import replace
+from datetime import datetime, timezone
 
 
 # ── sinais ──────────────────────────────────────────────────────────────────
@@ -134,16 +135,32 @@ RSS = b"""<?xml version="1.0"?><rss><channel>
 <item><title>ECB signals pause as euro slips</title><pubDate>Mon, 05 Jan 2026 10:00:00 GMT</pubDate></item>
 <item><title>Bitcoin miners rally</title><pubDate>Mon, 05 Jan 2026 10:00:00 GMT</pubDate></item>
 <item><title>Yen jumps on BoJ talk</title></item>
+<item><title>Boeing deliveries rise</title><pubDate>Mon, 05 Jan 2026 10:00:00 GMT</pubDate></item>
+<item><title>Urban development plans approved</title><pubDate>Mon, 05 Jan 2026 10:00:00 GMT</pubDate></item>
+<item><title>Old euro story</title><pubDate>Thu, 01 Jan 2026 10:00:00 GMT</pubDate></item>
 </channel></rss>"""
+
+NEWS_NOW = datetime(2026, 1, 5, 12, tzinfo=timezone.utc)
 
 
 def test_news_filters_by_currency(cfg):
     items = _parse_feed(RSS, "feed")
-    assert len(items) == 3
-    agent = NewsAgent(replace(cfg, news_rss=["http://feed"], news_max_age_h=10_000), fetch=lambda url: RSS)
-    titles = [h.title for h in agent.headlines_for("EURUSD")]
-    assert titles == ["ECB signals pause as euro slips"]
+    assert len(items) == 6
+    agent = NewsAgent(replace(cfg, news_rss=["http://feed"]), fetch=lambda url: RSS, clock=lambda: NEWS_NOW)
+    assert [h.title for h in agent.headlines_for("EURUSD")] == ["ECB signals pause as euro slips"]
     assert [h.title for h in agent.headlines_for("USDJPY")] == ["Yen jumps on BoJ talk"]
+
+
+def test_news_matches_whole_words_only(cfg):
+    agent = NewsAgent(replace(cfg, news_rss=["http://feed"]), fetch=lambda url: RSS, clock=lambda: NEWS_NOW)
+    assert agent.headlines_for("GBPJPY") == [h for h in agent.headlines_for("GBPJPY") if "Boeing" not in h.title]
+    assert all("Urban" not in h.title for h in agent.headlines_for("AUDUSD"))
+
+
+def test_news_drops_old_headlines(cfg):
+    agent = NewsAgent(replace(cfg, news_rss=["http://feed"], news_max_age_h=12),
+                      fetch=lambda url: RSS, clock=lambda: NEWS_NOW)
+    assert all("Old euro" not in h.title for h in agent.headlines_for("EURUSD"))
 
 
 def test_news_survives_broken_feed(cfg):
@@ -176,6 +193,25 @@ def test_breakeven_then_trailing_only_forward(cfg):
     assert be is not None and be <= 1.1
 
 
+def test_position_manager_isolates_broker_failures(cfg):
+    from nexus_engine.execution.broker import BrokerError
+
+    class Flaky(PaperBroker):
+        def quote(self, symbol):
+            if symbol == "GBPUSD":
+                raise BrokerError("sem cotação")
+            return super().quote(symbol)
+
+    b = Flaky(10_000)
+    b.set_price("EURUSD", 1.1013)
+    pm = PositionManager(cfg, b, Journal(None))
+    bad = _pos(id="X", symbol="GBPUSD")
+    good = _pos(id="Y")
+    b._positions["Y"] = good
+    pm.manage([bad, good], {"EURUSD": make_series(30, vol=0.0002, seed=9)}, {})
+    assert good.sl >= good.entry  # a falha no GBPUSD não impediu o breakeven do EURUSD
+
+
 def test_stop_guard_restores_missing_stop(cfg):
     broker = PaperBroker(10_000)
     broker.set_price("EURUSD", 1.1)
@@ -196,3 +232,26 @@ def test_paper_broker_sl_tp_and_pnl():
     closed = b.on_bar("EURUSD", bar)
     assert closed[0].reason == "sl"                                   # pessimista
     assert closed[0].pnl < 0 and abs(closed[0].pnl + 0.5 * (p.entry - 1.098) * 100_000) < 0.01
+
+
+def test_paper_commission_in_recorded_pnl_and_breakeven_label():
+    from datetime import timedelta
+    from nexus_engine.models import OrderIntent
+    b = PaperBroker(10_000, commission_per_lot=7.0)
+    b.set_price("EURUSD", 1.10000, T0)
+    p = b.submit(OrderIntent(_signal(), 1.0, 200))
+    assert b.balance == 10_000 - 7.0
+    b.modify_sl(p.id, p.entry)  # breakeven
+    closed = b.on_bar("EURUSD", Candle(T0 + timedelta(hours=1), 1.1, 1.1, 1.0990, 1.0995))
+    t = closed[0]
+    assert t.reason == "breakeven"
+    assert t.pnl == -19.0                     # spread de 12 (entra no ask, sai no bid) + comissão de 7
+    assert abs(b.balance - (10_000 + t.pnl)) < 1e-6  # comissão debitada uma única vez
+
+
+def test_tick_value_drives_sizing_and_pnl():
+    from nexus_engine.data import loss_per_lot
+    spec = replace(spec_for("EURJPY"), tick_value=0.65)  # valor real do tick vindo do MT5
+    # 1 JPY de distância = 1000 ticks * 0.65 = 650 por lote, sem tabela de câmbio
+    assert abs(loss_per_lot(spec, 160.0, 159.0) - 650.0) < 1e-6
+    assert loss_per_lot(replace(spec, tick_value=0.0), 160.0, 159.0) == 0.0  # sem tick → sizer recusa

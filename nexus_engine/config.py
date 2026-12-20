@@ -40,7 +40,17 @@ def load_dotenv(path: Path) -> None:
             continue
         key, _, value = line.partition("=")
         key = key.strip()
-        value = value.strip().strip('"').strip("'")
+        value = value.strip()
+        if value[:1] in ('"', "'"):
+            q = value[0]
+            end = value.find(q, 1)
+            value = value[1:end] if end > 0 else value[1:]
+        else:
+            # comentário inline: " # ..." fora de aspas (um # colado ao valor é mantido)
+            for marker in (" #", "\t#"):
+                if marker in value:
+                    value = value.split(marker, 1)[0]
+            value = value.strip()
         if key and key not in os.environ:
             os.environ[key] = value
 

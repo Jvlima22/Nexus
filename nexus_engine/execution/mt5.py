@@ -87,6 +87,7 @@ class Mt5Feed:
             symbol=symbol, digits=info.digits, point=info.point, tick_size=info.trade_tick_size,
             contract_size=info.trade_contract_size, volume_min=info.volume_min,
             volume_max=info.volume_max, volume_step=info.volume_step, spread_points=float(info.spread),
+            tick_value=float(info.trade_tick_value),
         )
 
     def quote(self, symbol: str) -> tuple[float, float]:
@@ -106,6 +107,7 @@ class Mt5Broker:
         self.cfg = cfg
         self.s = session
         self.feed = Mt5Feed(session)
+        self._closed_cache: dict[str, ClosedTrade] = {}
         self.s.connect()
         if not self.s.is_demo() and not cfg.allow_real_account:
             raise BrokerError(
@@ -140,7 +142,10 @@ class Mt5Broker:
 
     def positions(self) -> list[Position]:
         self.s.connect()
-        rows = self.mt5.positions_get() or []
+        rows = self.mt5.positions_get()
+        if rows is None:
+            # Falha de leitura não é "conta zerada": operar sem saber a exposição é pior que pular o ciclo.
+            raise BrokerError(f"MT5 não listou as posições: {self.mt5.last_error()}")
         out = []
         for p in rows:
             if p.magic != self.cfg.magic:
@@ -169,9 +174,15 @@ class Mt5Broker:
                 "type_filling": filling,
             }
             last = mt5.order_send(req)
-            if last is not None and last.retcode == mt5.TRADE_RETCODE_DONE:
+            done_partial = getattr(mt5, "TRADE_RETCODE_DONE_PARTIAL", 10010)
+            if last is not None and last.retcode in (mt5.TRADE_RETCODE_DONE, done_partial):
+                filled = float(getattr(last, "volume", 0) or 0)
+                if last.retcode == done_partial and filled <= 0:
+                    break  # nada executado: não manda outra ordem cheia por cima
+                # IOC parcial: o pedaço executado fica aberto e o resto é cancelado. Não
+                # reenviar como FOK (abriria volume acima do aprovado pelo risco).
                 return Position(
-                    id=str(last.order), symbol=s.symbol, side=s.side, volume=intent.volume,
+                    id=str(last.order), symbol=s.symbol, side=s.side, volume=filled or intent.volume,
                     entry=float(last.price or price), sl=s.sl, tp=s.tp,
                     opened_at=datetime.now(timezone.utc), initial_sl=s.sl,
                     signal_id=s.id, risk_amount=intent.risk_amount,
@@ -209,24 +220,52 @@ class Mt5Broker:
         return None  # o fechamento entra pelo closed_trades() no próximo ciclo
 
     def closed_trades(self, days: int = 7) -> list[ClosedTrade]:
+        """Posições do engine fechadas por COMPLETO nos últimos `days` dias.
+
+        Cada posição vira um único ClosedTrade, somando todas as saídas (fechamento
+        parcial feito no terminal inclusive). A entrada é buscada pela posição, então
+        uma posição aberta antes da janela também é encontrada. Posição ainda aberta
+        (parcialmente fechada) espera até fechar de vez.
+        """
         mt5 = self.mt5
         now = datetime.now(timezone.utc)
-        deals = mt5.history_deals_get(now - timedelta(days=days), now) or []
-        entries = {d.position_id: d for d in deals if d.entry == mt5.DEAL_ENTRY_IN and d.magic == self.cfg.magic}
-        out = []
-        for d in deals:
-            if d.entry != mt5.DEAL_ENTRY_OUT or d.position_id not in entries:
-                continue
-            e = entries[d.position_id]
-            comment = (d.comment or "").lower()
-            reason = "tp" if "tp" in comment else "sl" if "sl" in comment else "manual"
-            out.append(ClosedTrade(
-                position_id=str(d.position_id), symbol=d.symbol,
-                side="BUY" if e.type == mt5.DEAL_TYPE_BUY else "SELL", volume=float(d.volume),
-                entry=float(e.price), exit=float(d.price),
-                opened_at=datetime.fromtimestamp(int(e.time), tz=timezone.utc),
-                closed_at=datetime.fromtimestamp(int(d.time), tz=timezone.utc),
-                pnl=float(d.profit) + float(getattr(d, "commission", 0.0)) + float(getattr(d, "swap", 0.0)),
-                reason=reason, signal_id=e.comment or "",
-            ))
-        return out
+        deals = mt5.history_deals_get(now - timedelta(days=days), now)
+        if deals is None:
+            raise BrokerError(f"MT5 não leu o histórico: {mt5.last_error()}")
+        out_types = {mt5.DEAL_ENTRY_OUT, getattr(mt5, "DEAL_ENTRY_OUT_BY", mt5.DEAL_ENTRY_OUT)}
+        pids = {str(d.position_id) for d in deals if d.entry in out_types}
+        pending = pids - set(self._closed_cache)
+        if pending:
+            open_ids = {p.id for p in self.positions()}
+            for pid in pending - open_ids:
+                trade = self._resolve_position(int(pid), out_types)
+                if trade:
+                    self._closed_cache[pid] = trade
+        return [self._closed_cache[p] for p in pids if p in self._closed_cache]
+
+    def _resolve_position(self, position_id: int, out_types: set) -> ClosedTrade | None:
+        mt5 = self.mt5
+        deals = mt5.history_deals_get(position=position_id)
+        if not deals:
+            return None
+        entry = next((d for d in deals if d.entry == mt5.DEAL_ENTRY_IN), None)
+        if entry is None or entry.magic != self.cfg.magic:
+            return None  # posição que não é do engine
+        outs = sorted((d for d in deals if d.entry in out_types), key=lambda d: d.time)
+        volume = sum(float(d.volume) for d in outs)
+        if not outs or volume <= 0:
+            return None
+        def cost(d) -> float:
+            return float(getattr(d, "commission", 0.0)) + float(getattr(d, "swap", 0.0)) + float(getattr(d, "fee", 0.0))
+        pnl = sum(float(d.profit) + cost(d) for d in outs) + cost(entry)
+        last = outs[-1]
+        comment = (last.comment or "").lower()
+        reason = "tp" if "tp" in comment else "sl" if "sl" in comment else "manual"
+        return ClosedTrade(
+            position_id=str(position_id), symbol=entry.symbol,
+            side="BUY" if entry.type == mt5.DEAL_TYPE_BUY else "SELL", volume=volume,
+            entry=float(entry.price), exit=sum(float(d.price) * float(d.volume) for d in outs) / volume,
+            opened_at=datetime.fromtimestamp(int(entry.time), tz=timezone.utc),
+            closed_at=datetime.fromtimestamp(int(last.time), tz=timezone.utc),
+            pnl=round(pnl, 2), reason=reason, signal_id=entry.comment or "",
+        )

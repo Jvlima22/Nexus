@@ -9,6 +9,7 @@ O texto das manchetes é tratado como dado (o prompt do gate deixa isso explíci
 from __future__ import annotations
 
 import logging
+import re
 import time
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -44,9 +45,10 @@ class Headline:
 class NewsAgent:
     name = "news"
 
-    def __init__(self, cfg: EngineConfig, fetch=None):
+    def __init__(self, cfg: EngineConfig, fetch=None, clock=None):
         self.cfg = cfg
         self._fetch = fetch or _http_get
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._cache: tuple[float, list[Headline]] = (0.0, [])
 
     def headlines_for(self, symbol: str, limit: int = 12) -> list[Headline]:
@@ -54,7 +56,9 @@ class NewsAgent:
         terms = [c.lower() for c in ccys]
         for c in ccys:
             terms += KEYWORDS.get(c, [])
-        out = [h for h in self._all() if any(t in h.title.lower() for t in terms)]
+        # palavra inteira: "boe" não casa com "Boeing", "rba" não casa com "Urban"
+        pattern = re.compile(r"(?<![a-z0-9])(" + "|".join(re.escape(t.strip()) for t in terms) + r")(?![a-z0-9])")
+        out = [h for h in self._all() if pattern.search(h.title.lower())]
         return out[:limit]
 
     def _all(self) -> list[Headline]:
@@ -62,7 +66,7 @@ class NewsAgent:
         if time.time() - ts < 300:
             return cached
         items: list[Headline] = []
-        cutoff = datetime.now(timezone.utc) - timedelta(hours=self.cfg.news_max_age_h)
+        cutoff = self._clock() - timedelta(hours=self.cfg.news_max_age_h)
         for url in self.cfg.news_rss:
             try:
                 items += [h for h in _parse_feed(self._fetch(url), url)

@@ -46,7 +46,7 @@ def load_folder(folder: Path, symbols: list[str]) -> dict[str, list[Candle]]:
 def run_backtest(cfg: EngineConfig, data: dict[str, list[Candle]],
                  start: datetime | None = None, end: datetime | None = None,
                  journal_path: Path | None = None) -> dict:
-    cfg = replace(cfg, mode="backtest", gate="off", streak_reset="daily")
+    cfg = replace(cfg, mode="backtest", gate="off")
     broker = PaperBroker(cfg.paper_initial_balance, cfg.commission_per_lot)
     journal = Journal(journal_path)
     engine = Engine(cfg, broker, journal)
@@ -177,5 +177,7 @@ def save_report(report: dict, reports_dir: Path) -> Path:
     path = reports_dir / f"backtest-{stamp}.json"
     text = json.dumps(report, ensure_ascii=False, indent=1)
     path.write_text(text, encoding="utf-8")
-    (reports_dir / "latest-backtest.json").write_text(text, encoding="utf-8")
+    tmp = reports_dir / "latest-backtest.json.tmp"
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(reports_dir / "latest-backtest.json")  # leitores nunca veem JSON pela metade
     return path

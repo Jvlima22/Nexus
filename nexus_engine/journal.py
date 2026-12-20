@@ -39,8 +39,11 @@ class Journal:
         st = self.agents.setdefault(agent, {"status": "idle", "last": None, "time": None, "count": 0})
         st.update(status=kind, last=message, time=row["t"], count=st["count"] + 1)
         if self.path:
-            with self.path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+            try:
+                with self.path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+            except OSError as exc:  # disco cheio/arquivo travado: registra no log e segue
+                logger.error("journal indisponível (%s): %s", self.path, exc)
         log = logger.warning if kind in ("veto", "refused", "error", "halt") else logger.info
         log("[%s] %s: %s", agent, kind, message)
         return row

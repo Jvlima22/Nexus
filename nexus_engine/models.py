@@ -35,6 +35,10 @@ class SymbolSpec:
     volume_max: float = 100.0
     volume_step: float = 0.01
     spread_points: float = 10.0  # usado só no paper/backtest
+    # Valor de 1 tick para 1 lote NA MOEDA DA CONTA (symbol_info.trade_tick_value
+    # do MT5). Quando presente, o lote e o P&L usam este valor e não a tabela
+    # aproximada de câmbio — conta em BRL/EUR e pares cruzados ficam corretos.
+    tick_value: float | None = None
 
     @property
     def pip(self) -> float:

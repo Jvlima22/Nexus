@@ -54,8 +54,12 @@ def cmd_run(args, cfg: EngineConfig) -> int:
     try:
         run(cfg, once=args.once)
     except (NotAllowed, BrokerError) as exc:
+        logging.getLogger("nexus").error("Engine não iniciou: %s", exc)
         print(f"Engine não iniciou: {exc}", file=sys.stderr)
         return 3
+    except Exception as exc:  # noqa: BLE001 — só chega aqui no --once
+        logging.getLogger("nexus").error("Ciclo único falhou: %s", exc)
+        return 1
     return 0
 
 
@@ -134,8 +138,16 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("reset-risk", help="zera a sequência de perdas (com o engine parado)")
 
     args = parser.parse_args(argv)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(name)s | %(message)s")
+    fmt = "%(asctime)s | %(levelname)s | %(name)s | %(message)s"
+    logging.basicConfig(level=logging.INFO, format=fmt)
     cfg = EngineConfig.from_env()
+    if args.cmd == "run":
+        # O iniciar_bot.vbs roda via pythonw (sem console): tudo também vai para arquivo.
+        log_dir = cfg.runtime_dir / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        fh = logging.FileHandler(log_dir / f"engine-{datetime.now(timezone.utc):%Y%m%d}.log", encoding="utf-8")
+        fh.setFormatter(logging.Formatter(fmt))
+        logging.getLogger().addHandler(fh)
     handlers = {"backtest": cmd_backtest, "run": cmd_run, "dashboard": cmd_dashboard,
                 "export-mt5": cmd_export, "gate-test": cmd_gate_test, "reset-risk": cmd_reset_risk}
     return handlers[args.cmd](args, cfg)

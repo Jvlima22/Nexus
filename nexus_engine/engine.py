@@ -60,19 +60,18 @@ class Engine:
         self.executor = Executor(broker, self.limits, journal)
         self.positions_mgr = PositionManager(cfg, broker, journal)
         self.equity_curve: list[tuple[str, float]] = []
+        self.paper_bars: dict[str, datetime] = {}  # marca d'água de candles do paper ao vivo
         self.counters = {"cycles": 0, "signals": 0, "gate_calls": 0, "approved": 0, "vetoed": 0, "filled": 0}
 
     # ── ciclo ───────────────────────────────────────────────────────────────
     def cycle(self, now: datetime, market: dict[str, MarketView]) -> dict:
         self.counters["cycles"] += 1
-        account = self.broker.account()
-        if self.state.roll_day(now.date(), account.balance, reset_streak=self.cfg.streak_reset == "daily"):
-            self.journal.event("logger", "day", f"novo dia {now.date()} | banca {account.balance:.2f}")
-        self._sync_closed()
+        self._sync_closed(now=now, account=self.broker.account())
 
         positions = self._positions()
         self.positions_mgr.manage(positions, {s: m.h1 for s, m in market.items()},
                                   {s: m.spec for s, m in market.items()})
+        self._sync_closed()  # fechamentos feitos pelo Stop Guard entram antes de qualquer entrada
         account = self.broker.account()
         positions = self._positions()
         if self.sink:
@@ -144,7 +143,8 @@ class Engine:
             self.journal.event("claude_gate", "approve", f"{signal.symbol}: {decision.reason}",
                                signal_id=signal.id, source=decision.source, latency_ms=decision.latency_ms)
 
-            pos, _ = self.executor.execute(intent, view.spec, account, positions, self.state, floating)
+            self._sync_closed()
+            pos, _ = self.executor.execute(intent, view.spec, self.state)
             if pos:
                 if self.sink:
                     self.sink.on_fill(pos, intent)
@@ -167,18 +167,44 @@ class Engine:
                 p.signal_id = meta.get("signal_id", p.signal_id)
         return out
 
-    def _sync_closed(self) -> None:
-        for t in self.broker.closed_trades():
-            meta = self.pos_meta.pop(t.position_id, None)
-            if meta and not t.r_multiple and meta.get("risk_amount"):
-                t.r_multiple = round(t.pnl / meta["risk_amount"], 3)
-            if self.state.record(t):
-                if self.sink:
-                    self.sink.on_close(t)
-                kind = "win" if t.pnl > 0 else "loss" if t.pnl < 0 else "flat"
-                self.journal.event("logger", kind,
-                                   f"{t.side} {t.symbol} fechada ({t.reason}) | P&L {t.pnl:+.2f} ({t.r_multiple:+.2f}R)",
-                                   position_id=t.position_id, pnl=t.pnl, r=t.r_multiple, reason=t.reason)
+    def _sync_closed(self, now: datetime | None = None, account=None) -> None:
+        """Contabiliza fechamentos novos. No início do ciclo (`now`), também vira o dia:
+
+        * fechamentos de dias anteriores entram no dia em que aconteceram (antes da virada);
+        * a banca de abertura do dia desconta o que já fechou hoje antes deste ciclo;
+        * no primeiro uso (sem estado salvo), histórico antigo é só marcado como visto.
+        """
+        new = sorted((t for t in self.broker.closed_trades() if t.position_id not in self.state.seen_closed),
+                     key=lambda t: t.closed_at)
+        if now is None:
+            for t in new:
+                self._record(t)
+            return
+        today = now.date()
+        before = [t for t in new if t.closed_at.date() < today]
+        todays = [t for t in new if t.closed_at.date() >= today]
+        for t in before:
+            if self.state.day is None:
+                self.state.seen_closed.add(t.position_id)
+            else:
+                self._record(t)
+        start = account.balance - sum(t.pnl for t in todays)
+        if self.state.roll_day(today, start, reset_streak=self.cfg.streak_reset == "daily"):
+            self.journal.event("logger", "day", f"novo dia {today} | banca de abertura {start:.2f}")
+        for t in todays:
+            self._record(t)
+
+    def _record(self, t) -> None:
+        meta = self.pos_meta.pop(t.position_id, None)
+        if meta and not t.r_multiple and meta.get("risk_amount"):
+            t.r_multiple = round(t.pnl / meta["risk_amount"], 3)
+        if self.state.record(t):
+            if self.sink:
+                self.sink.on_close(t)
+            kind = "win" if t.pnl > 0 else "loss" if t.pnl < 0 else "flat"
+            self.journal.event("logger", kind,
+                               f"{t.side} {t.symbol} fechada ({t.reason}) | P&L {t.pnl:+.2f} ({t.r_multiple:+.2f}R)",
+                               position_id=t.position_id, pnl=t.pnl, r=t.r_multiple, reason=t.reason)
 
     def _summary(self) -> dict:
         return dict(self.counters)
@@ -213,6 +239,7 @@ class Engine:
         snap["risk"].pop("seen_closed", None)
         snap["pos_meta"] = self.pos_meta
         snap["risk_state"] = self.state.to_dict()
+        snap["paper_bars"] = {k: v.isoformat() for k, v in self.paper_bars.items()}
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(snap, ensure_ascii=False, indent=1), encoding="utf-8")
         tmp.replace(path)

@@ -48,10 +48,14 @@ class SupabaseSink:
             return None
         try:
             from supabase import create_client
+            client = create_client(url, key)
         except ImportError:
             logger.warning("pacote supabase não instalado; espelho no Supabase desligado")
             return None
-        return cls(create_client(url, key), user, magic)
+        except Exception as exc:  # noqa: BLE001 — config errada do espelho não pode impedir o robô
+            logger.warning("Supabase não configurou (%s); espelho desligado", exc)
+            return None
+        return cls(client, user, magic)
 
     def on_fill(self, pos: Position, intent: OrderIntent) -> None:
         now = datetime.now(timezone.utc)
@@ -74,7 +78,7 @@ class SupabaseSink:
         self._run(lambda: self.sb.table("bankroll_history").insert({
             "user_id": self.user_id, "balance": a.balance, "equity": a.equity,
             "margin_level": a.margin_level, "currency": a.currency,
-            "account_type": "demo" if a.is_demo else "real", "source": "nexus_mt5",
+            "account_type": "practice" if a.is_demo else "real", "source": "nexus_mt5",
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }).execute(), "snapshot de conta")
 

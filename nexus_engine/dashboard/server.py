@@ -41,17 +41,24 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/state":
             states = {}
             for mode in ("paper", "mt5", "backtest"):
-                p = self.cfg.runtime_dir / f"state-{mode}.json"
-                if p.is_file():
-                    states[mode] = json.loads(p.read_text(encoding="utf-8"))
-            report = self.cfg.reports_dir / "latest-backtest.json"
+                data = _read_json(self.cfg.runtime_dir / f"state-{mode}.json")
+                if data is not None:
+                    states[mode] = data
             payload = {
                 "preferred": self.cfg.mode,
                 "states": states,
-                "backtest": json.loads(report.read_text(encoding="utf-8")) if report.is_file() else None,
+                "backtest": _read_json(self.cfg.reports_dir / "latest-backtest.json"),
             }
             return self._send(200, json.dumps(payload).encode(), "application/json")
         return self._send(404, b"not found", "text/plain")
+
+
+def _read_json(path: Path):
+    """None se o arquivo não existe ou está ilegível — um arquivo ruim não derruba o painel."""
+    try:
+        return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+    except (OSError, ValueError):
+        return None
 
 
 def serve(cfg: EngineConfig, port: int = 8765) -> None:

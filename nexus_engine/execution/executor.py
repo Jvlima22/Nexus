@@ -1,12 +1,15 @@
 """
-Executor — a última porta. Refaz TODAS as checagens de risco no instante do
-envio (agora exigindo a aprovação do Claude Gate) e recusa qualquer ordem fora
-dos limites. Só então chama a corretora. Nada chega à corretora por outro caminho.
+Executor — a última porta. No instante do envio ele relê da corretora a conta,
+as posições e a cotação (o Claude pode ter levado segundos), recalcula o risco
+no preço real de execução e refaz TODAS as checagens, agora exigindo a
+aprovação do Claude Gate. Qualquer violação recusa a ordem. Nada chega à
+corretora por outro caminho.
 """
 from __future__ import annotations
 
+from ..data import loss_per_lot
 from ..journal import Journal
-from ..models import Account, OrderIntent, Position, SymbolSpec
+from ..models import OrderIntent, Position, SymbolSpec
 from ..risk import RiskLimits, RiskState, Violation
 from .broker import Broker, BrokerError
 
@@ -19,17 +22,31 @@ class Executor:
         self.limits = limits
         self.journal = journal
 
-    def execute(self, intent: OrderIntent, spec: SymbolSpec, account: Account,
-                positions: list[Position], state: RiskState, floating_pnl: float = 0.0
+    def execute(self, intent: OrderIntent, spec: SymbolSpec, state: RiskState
                 ) -> tuple[Position | None, list[Violation]]:
         s = intent.signal
-        violations = self.limits.check(intent, spec, account, positions, state,
-                                       floating_pnl=floating_pnl, require_gate=True)
+        try:
+            account = self.broker.account()
+            positions = self.broker.positions()
+            bid, ask = self.broker.quote(s.symbol)
+            prices = self.broker.prices()
+        except BrokerError as exc:
+            return self._refuse(s, [Violation("BROKER_STATE", f"estado da corretora indisponível: {exc}")])
+
+        exec_price = ask if s.side == "BUY" else bid
+        extra: list[Violation] = []
+        if (s.side == "BUY" and exec_price <= s.sl) or (s.side == "SELL" and exec_price >= s.sl):
+            extra.append(Violation("SL_INVALID", f"preço de execução {exec_price} já passou do stop {s.sl}"))
+        # risco no preço real de execução (nunca menor que o calculado no sinal)
+        risk_now = round(loss_per_lot(spec, exec_price, s.sl, prices) * intent.volume, 2)
+        intent.risk_amount = max(intent.risk_amount, risk_now)
+
+        violations = extra + self.limits.check(
+            intent, spec, account, positions, state,
+            floating_pnl=account.equity - account.balance, require_gate=True,
+        )
         if violations:
-            self.journal.event("executor", "refused",
-                               f"{s.symbol} {s.side} recusada: " + "; ".join(v.code for v in violations),
-                               signal_id=s.id, violations=[v.__dict__ for v in violations])
-            return None, violations
+            return self._refuse(s, violations)
         try:
             pos = self.broker.submit(intent)
         except BrokerError as exc:
@@ -41,3 +58,9 @@ class Executor:
             signal_id=s.id, position_id=pos.id, risk=intent.risk_amount, broker=self.broker.name,
         )
         return pos, []
+
+    def _refuse(self, s, violations: list[Violation]) -> tuple[None, list[Violation]]:
+        self.journal.event("executor", "refused",
+                           f"{s.symbol} {s.side} recusada: " + "; ".join(v.code for v in violations),
+                           signal_id=s.id, violations=[v.__dict__ for v in violations])
+        return None, violations

@@ -12,7 +12,7 @@ import json
 from pathlib import Path
 from typing import Protocol
 
-from ..data import spec_for, usd_per_unit
+from ..data import price_move_value, spec_for
 from ..models import Account, Candle, ClosedTrade, OrderIntent, Position, SymbolSpec, utcnow
 
 
@@ -157,21 +157,24 @@ class PaperBroker:
     def _stop_reason(self, pos: Position) -> str:
         if pos.sl == pos.initial_sl:
             return "sl"
-        moved_past_entry = (pos.sl - pos.entry) * pos.direction >= 0
-        return "trailing" if moved_past_entry else "sl"
+        s = self.spec(pos.symbol)
+        if abs(pos.sl - pos.entry) <= s.point / 2:
+            return "breakeven"
+        return "trailing" if (pos.sl - pos.entry) * pos.direction > 0 else "sl"
 
     def _exit_price(self, pos: Position) -> float:
         bid, ask = self.quote(pos.symbol)
         return bid if pos.side == "BUY" else ask
 
     def _pnl(self, pos: Position, exit_price: float) -> float:
+        """P&L bruto (sem comissão) na moeda da conta."""
         s = self.spec(pos.symbol)
-        quote_amount = (exit_price - pos.entry) * pos.direction * pos.volume * s.contract_size
-        return quote_amount * usd_per_unit(s.quote, self._bid)
+        return price_move_value(s, (exit_price - pos.entry) * pos.direction, self._bid) * pos.volume
 
     def _close(self, pos: Position, price: float, reason: str) -> ClosedTrade:
-        pnl = round(self._pnl(pos, price), 2)
-        self.balance += pnl
+        gross = self._pnl(pos, price)
+        self.balance += gross  # a comissão já saiu do saldo na abertura
+        pnl = round(gross - self.commission_per_lot * pos.volume, 2)  # resultado líquido registrado
         risk = pos.risk_amount or 0.0
         trade = ClosedTrade(
             position_id=pos.id, symbol=pos.symbol, side=pos.side, volume=pos.volume,

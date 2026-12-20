@@ -45,11 +45,26 @@ def test_executor_refuses_without_gate_and_fills_with_it(cfg):
     s = Signal(id="s", symbol="EURUSD", side="BUY", entry=1.10012, sl=1.098, tp=1.10267,
                time=datetime.now(timezone.utc))
     intent = OrderIntent(s, 0.4, 88.0)
-    pos, v = ex.execute(intent, spec_for("EURUSD"), Account(10_000, 10_000), [], RiskState())
+    pos, v = ex.execute(intent, spec_for("EURUSD"), RiskState())
     assert pos is None and v[0].code == "GATE_NOT_APPROVED" and broker.positions() == []
     intent.gate = GateDecision(True, "ok", "claude")
-    pos, v = ex.execute(intent, spec_for("EURUSD"), Account(10_000, 10_000), [], RiskState())
+    pos, v = ex.execute(intent, spec_for("EURUSD"), RiskState())
     assert pos is not None and v == []
+
+
+def test_executor_rechecks_risk_at_execution_price(cfg):
+    broker = PaperBroker(10_000)
+    broker.set_price("EURUSD", 1.1010)  # preço andou enquanto o Claude respondia
+    ex = Executor(broker, RiskLimits(cfg), Journal(None))
+    s = Signal(id="s", symbol="EURUSD", side="BUY", entry=1.10000, sl=1.09800, tp=1.10240,
+               time=datetime.now(timezone.utc))
+    intent = OrderIntent(s, 0.5, 100.0, gate=GateDecision(True, "ok", "claude"))
+    pos, v = ex.execute(intent, spec_for("EURUSD"), RiskState())
+    assert pos is None and "RISK_EXCEEDED" in {x.code for x in v}
+    broker.set_price("EURUSD", 1.0977)  # ask 1.09782: execução já abaixo do stop
+    pos, v = ex.execute(OrderIntent(s, 0.1, 20.0, gate=GateDecision(True, "ok", "claude")),
+                        spec_for("EURUSD"), RiskState())
+    assert pos is None and "SL_INVALID" in {x.code for x in v}
 
 
 def _data(n=2500):
@@ -59,6 +74,51 @@ def _data(n=2500):
         "USDJPY": make_series(n, 150.0, drift=0.00003, vol=0.0011, seed=13),
         "AUDNZD": make_series(n, 1.09, drift=0.0, vol=0.0009, seed=14),
     }
+
+
+def test_env_inline_comments(tmp_path, monkeypatch):
+    from nexus_engine.config import load_dotenv
+    env = tmp_path / ".env"
+    env.write_text('NEXUS_T1=0.01      # teto\nNEXUS_T2="a # b"\nNEXUS_T3=abc#def\nNEXUS_T4=daily\t# x\n')
+    for k in ("NEXUS_T1", "NEXUS_T2", "NEXUS_T3", "NEXUS_T4"):
+        monkeypatch.delenv(k, raising=False)
+    load_dotenv(env)
+    import os
+    assert os.environ["NEXUS_T1"] == "0.01" and os.environ["NEXUS_T2"] == "a # b"
+    assert os.environ["NEXUS_T3"] == "abc#def" and os.environ["NEXUS_T4"] == "daily"
+
+
+def test_shipped_env_example_parses(tmp_path, monkeypatch):
+    from pathlib import Path
+    import nexus_engine.config as config
+    example = Path(config.REPO_ROOT / ".env.example").read_text(encoding="utf-8")
+    for line in example.splitlines():
+        if line.startswith("NEXUS_"):
+            monkeypatch.delenv(line.split("=", 1)[0], raising=False)
+    (tmp_path / ".env").write_text(example, encoding="utf-8")
+    monkeypatch.setattr(config, "REPO_ROOT", tmp_path)
+    cfg = config.EngineConfig.from_env(runtime_dir=tmp_path / "rt")
+    assert cfg.risk_per_trade_pct == 0.01 and cfg.streak_reset == "daily" and cfg.mode == "paper"
+
+
+def test_day_start_balance_excludes_todays_closures(cfg):
+    from nexus_engine.engine import Engine
+    from nexus_engine.models import ClosedTrade
+    now = datetime(2026, 1, 6, 10, tzinfo=timezone.utc)
+
+    class B(PaperBroker):
+        def closed_trades(self):
+            return [ClosedTrade("y1", "EURUSD", "BUY", 1, 1, 1, now, now - timedelta(days=1, hours=2), -50, "sl"),
+                    ClosedTrade("t1", "EURUSD", "BUY", 1, 1, 1, now, now - timedelta(hours=1), -390, "sl")]
+
+    b = B(9_560)  # saldo já com as duas perdas
+    st = RiskState(day=(now - timedelta(days=1)).date(), day_start_balance=10_000, consecutive_losses=2)
+    e = Engine(replace(cfg, streak_reset="daily"), b, Journal(None), state=st)
+    e._sync_closed(now=now, account=b.account())
+    assert st.day == now.date()
+    assert st.day_start_balance == 9_950        # abertura de hoje, antes da perda de 390
+    assert st.realized_today == -390
+    assert st.consecutive_losses == 1           # a perda de ontem não conta na sequência de hoje
 
 
 def test_backtest_respects_limits(cfg, tmp_path):
@@ -195,3 +255,101 @@ def test_engine_calls_claude_only_after_precheck(cfg):
     engine3.broker.set_price("EURUSD", last, h1[-1].time)
     engine3.cycle(now, {"EURUSD": view})
     assert len(engine3.broker.positions()) == 1
+
+
+def test_mt5_positions_failure_is_not_flat(tmp_path):
+    cfg = EngineConfig(mode="mt5", gate="off", runtime_dir=tmp_path)
+    fake = FakeMt5()
+    fake.positions_get = lambda **kw: None
+    broker = Mt5Broker(cfg, Mt5Session(cfg, mt5=fake))
+    with pytest.raises(BrokerError):
+        broker.positions()
+
+
+def test_mt5_partial_fill_is_not_resent(tmp_path):
+    cfg = EngineConfig(mode="mt5", gate="off", runtime_dir=tmp_path)
+    fake = FakeMt5()
+    fake.order_send = lambda req: (fake.sent.append(req), SimpleNamespace(
+        retcode=10010, order=7, price=req["price"], volume=0.04, comment="partial"))[1]
+    broker = Mt5Broker(cfg, Mt5Session(cfg, mt5=fake))
+    s = Signal(id="x", symbol="EURUSD", side="BUY", entry=1.1001, sl=1.098, tp=1.103, time=datetime.now(timezone.utc))
+    pos = broker.submit(OrderIntent(s, 0.1, 20.0))
+    assert len(fake.sent) == 1 and pos.volume == 0.04
+
+
+def test_mt5_closed_trades_aggregates_and_finds_old_entry(tmp_path):
+    cfg = EngineConfig(mode="mt5", gate="off", runtime_dir=tmp_path)
+    fake = FakeMt5()
+    fake.DEAL_ENTRY_IN, fake.DEAL_ENTRY_OUT, fake.DEAL_TYPE_BUY = 0, 1, 0
+    now = datetime.now(timezone.utc).timestamp()
+    entry = SimpleNamespace(entry=0, magic=cfg.magic, symbol="EURUSD", type=0, price=1.1, time=now - 20 * 86400,
+                            comment="EURUSD-BUY", position_id=9, volume=0.2, profit=0, commission=-1.4, swap=0)
+    out1 = SimpleNamespace(entry=1, magic=cfg.magic, symbol="EURUSD", type=1, price=1.102, time=now - 3600,
+                           comment="", position_id=9, volume=0.1, profit=20.0, commission=-0.7, swap=0)
+    out2 = SimpleNamespace(entry=1, magic=cfg.magic, symbol="EURUSD", type=1, price=1.098, time=now - 60,
+                           comment="[sl 1.098]", position_id=9, volume=0.1, profit=-20.0, commission=-0.7, swap=-0.2)
+
+    def deals(*a, position=None):
+        return [entry, out1, out2] if position == 9 else [out1, out2]  # a janela não tem a entrada
+    fake.history_deals_get = deals
+    fake.positions_get = lambda **kw: []
+    broker = Mt5Broker(cfg, Mt5Session(cfg, mt5=fake))
+    trades = broker.closed_trades()
+    assert len(trades) == 1
+    t = trades[0]
+    assert t.volume == 0.2 and t.reason == "sl" and abs(t.exit - 1.1) < 1e-9
+    assert t.pnl == round(20 - 20 - 0.7 - 0.7 - 0.2 - 1.4, 2)
+
+
+def test_supabase_sink_uses_practice_for_demo():
+    from nexus_engine.sinks import SupabaseSink
+    rows = []
+
+    class T:
+        def insert(self, row):
+            rows.append(row)
+            return SimpleNamespace(execute=lambda: None)
+
+    sink = SupabaseSink(SimpleNamespace(table=lambda name: T()), "user", 1)
+    sink.on_account(Account(1000, 1000, is_demo=True))
+    sink.on_account(Account(1000, 1000, is_demo=False))
+    assert [r["account_type"] for r in rows] == ["practice", "real"]
+
+
+def test_journal_survives_unwritable_file(tmp_path):
+    target = tmp_path / "dir_not_file"
+    target.mkdir()
+    j = Journal(target)  # abrir um diretório como arquivo falha com OSError
+    j.event("logger", "error", "não pode derrubar o laço")
+    assert j.recent[-1]["msg"] == "não pode derrubar o laço"
+
+
+def test_paper_replays_missed_bars_for_restored_positions(tmp_path):
+    from nexus_engine.engine import MarketView
+    from nexus_engine.live import _update_paper
+    book = tmp_path / "book.json"
+    b = PaperBroker(10_000, book_path=book)
+    h1 = make_series(80, 1.10, vol=0.0005, seed=2)
+    b.set_price("EURUSD", h1[40].close, h1[40].time)
+    s = Signal(id="s", symbol="EURUSD", side="BUY", entry=h1[40].close, sl=h1[40].close - 0.0004,
+               tp=h1[40].close + 0.05, time=h1[40].time)
+    b.submit(OrderIntent(s, 0.1, 4.0))
+    restored = PaperBroker(10_000, book_path=book)        # reinício: posição volta do disco
+    dip = replace(h1[45], low=s.sl - 0.001)               # stop tocado com o engine parado
+    bars = h1[:45] + [dip] + h1[46:]
+    view = MarketView(h4=[], h1=bars, spec=spec_for("EURUSD"), bid=bars[-1].close + 0.01, ask=bars[-1].close + 0.0101)
+    _update_paper(restored, {"EURUSD": view}, {}, bars[-1].time + timedelta(hours=1))
+    assert restored.positions() == [] and restored.closed_trades()[0].reason == "sl"
+
+
+def test_run_once_failure_returns_nonzero(tmp_path, monkeypatch):
+    import nexus_engine.live as live
+    from nexus_engine.__main__ import cmd_run
+
+    class Boom:
+        journal = Journal(None)
+
+    monkeypatch.setattr(live, "build", lambda cfg: (Boom(), None))
+    monkeypatch.setattr(live, "fetch_market", lambda *a: (_ for _ in ()).throw(RuntimeError("x")))
+    rc = cmd_run(SimpleNamespace(once=True), EngineConfig(mode="paper", gate="off", runtime_dir=tmp_path))
+    assert rc == 1
