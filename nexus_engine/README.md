@@ -46,6 +46,82 @@ Travas do modo `mt5` (em `validation.py` e `execution/mt5.py`):
 
 `NEXUS_SKIP_VALIDATION=true` pula a trava 2. Use por sua conta.
 
+## Cripto: perpétuos lineares via ccxt
+
+`NEXUS_MARKET=crypto` troca a fonte de dados do MT5 por uma corretora de
+perpétuos (contratos lineares em USDT/USDC) através do [ccxt](https://github.com/ccxt/ccxt).
+Os agentes, o risco, o Claude Gate e o executor são os mesmos.
+
+**Corretora padrão: Bybit** (`NEXUS_CRYPTO_EXCHANGE=bybit`). Motivos: testnet
+completa de perpétuos USDT (conta de teste com saldo fictício), stop e alvo
+anexados à própria ordem de entrada e editáveis na posição, e websocket no
+ccxt.pro. Binance futures saiu do modo sandbox do ccxt e a Hyperliquid pede a
+chave privada de uma carteira. Outra corretora do ccxt com perpétuos lineares
+funciona trocando o id; nela o stop e o alvo vão como ordens reduce-only
+separadas logo após a entrada.
+
+| `NEXUS_MODE` | Dados | Ordens |
+|---|---|---|
+| `paper` + `NEXUS_MARKET=crypto` | dado público da rede principal (sem chave) | conta simulada |
+| `crypto` | testnet da corretora | conta **testnet** — só com `NEXUS_CRYPTO_ENABLED=true` |
+| `crypto` + `NEXUS_CRYPTO_TESTNET=false` | rede principal | conta **real** — só com `NEXUS_ALLOW_REAL_ACCOUNT=true` e backtest aprovado |
+
+Travas do modo `crypto` (em `validation.py` e `execution/crypto.py`):
+1. `NEXUS_CRYPTO_ENABLED=true` explícito; testnet por padrão.
+2. Rede principal exige `NEXUS_CRYPTO_TESTNET=false` **e** `NEXUS_ALLOW_REAL_ACCOUNT=true`
+   **e** o mesmo backtest aprovado do mt5. Na testnet o backtest não é exigido
+   (o saldo é fictício e serve para validar o conector).
+3. Chave só do ambiente: `CRYPTO_API_KEY` / `CRYPTO_API_SECRET` (e
+   `CRYPTO_API_PASSWORD` nas corretoras com passphrase). Crie a chave **sem
+   permissão de saque**, de preferência numa subconta só do robô.
+4. Margem isolada e alavancagem baixa por símbolo antes da primeira ordem
+   (`NEXUS_CRYPTO_LEVERAGE`, padrão 2, **teto rígido 3**). Se a corretora recusar,
+   a ordem não sai.
+5. Entrada LIMIT IOC no pior preço que o risco aprovou: não executa mais caro que
+   isso, e o que não executar na hora é cancelado. Fill parcial ajusta o risco.
+6. Stop obrigatório na corretora. Se o stop não ficar, a posição é fechada na hora.
+   Trailing coloca o stop novo **antes** de cancelar o antigo.
+7. Só gerencia posições que o próprio engine abriu (registro em
+   `runtime/crypto-book-<corretora>-<rede>.json`), como o magic do MT5. Registro
+   de testnet e de rede real não se misturam.
+
+Regras de risco a mais para cripto (em `risk.py`):
+- `LEVERAGE_EXCEEDED`: nocional de todas as posições ≤ patrimônio × alavancagem.
+  O Sizer já corta o lote para caber.
+- `FUNDING_ADVERSE`: funding contra a posição acima de
+  `NEXUS_CRYPTO_MAX_FUNDING_RATE` (padrão 0,05% por período) veta o sinal. O
+  funding também vai no contexto que o Claude Gate lê.
+- Cripto opera 24/7: o "mercado fechado" de fim de semana só vale para forex/ouro.
+- Correlação: comprar BTCUSDT e ETHUSDT ao mesmo tempo conta como dupla exposição
+  vendida em USDT e é bloqueada com `NEXUS_MAX_CURRENCY_EXPOSURE=1` (o padrão).
+
+Tempo real: um websocket (ccxt.pro) mantém o topo do livro e o candle de 1h de
+cada símbolo. A cotação sai do websocket; candles fechados saem da REST (fonte
+oficial) assim que um candle novo fecha, com o websocket de reserva se a REST
+falhar. Queda do websocket reconecta sozinha; sem websocket, tudo segue por REST.
+Com cripto o laço consulta a cada 15 s (`NEXUS_POLL_INTERVAL_S`).
+
+```powershell
+# 1. Histórico público (sem chave) e backtest com a regra real do contrato
+python -m nexus_engine export-crypto --out dados-cripto --bars 8000
+$env:NEXUS_MARKET="crypto"; python -m nexus_engine backtest --data dados-cripto
+
+# 2. Paper com preço real da Bybit
+$env:NEXUS_MARKET="crypto"; python -m nexus_engine run
+
+# 3. Testnet (conta em testnet.bybit.com, chave de API de lá no .env)
+python -m nexus_engine crypto-check        # mercados, cotação, funding, saldo — não envia ordem
+$env:NEXUS_MODE="crypto"; $env:NEXUS_CRYPTO_ENABLED="true"; python -m nexus_engine run
+```
+
+Limites conhecidos:
+- O funding pago/recebido não entra no P&L do paper nem do backtest (o resultado
+  real fica um pouco diferente em posições longas).
+- Fora da Bybit, o stop fica numa ordem reduce-only separada e o engine confia no
+  registro para saber o stop atual; se alguém cancelar essa ordem à mão, o engine
+  não percebe.
+- O espelho no Supabase (`sinks.py`) continua só no modo `mt5`.
+
 ## Uso (Windows, na pasta do projeto)
 
 ```powershell
@@ -90,7 +166,11 @@ correlação, trava diária com P&L flutuante, gate exigido no executor, gate
 falhando fechado (timeout, JSON inválido, recusa, orçamento), stop pessimista
 no paper, breakeven/trailing só a favor, backtest de ponta a ponta sem passar do
 limite de posições e sem perda muito além de 1R, travas do modo mt5, e o
-adaptador MT5 com um terminal falso (recusa conta real, SL/TP/magic em toda ordem).
+adaptador MT5 com um terminal falso (recusa conta real, SL/TP/magic em toda ordem),
+e o conector de cripto com uma corretora falsa (`test_crypto.py`: travas de rede e
+de chave, IOC no preço aprovado, margem/alavancagem antes da ordem, stop anexado
+ou posição fechada, reduce-only fora da Bybit, P&L pelas execuções, nocional e
+funding no risco, websocket reconectando, backtest 24/7 e um ciclo do laço ao vivo).
 
 ## O que ainda não existe
 

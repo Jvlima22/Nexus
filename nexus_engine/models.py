@@ -12,6 +12,25 @@ def utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+# Moedas de liquidação dos perpétuos de cripto (contratos lineares em stablecoin).
+CRYPTO_QUOTES = ("USDT", "USDC")
+
+
+def is_crypto_symbol(symbol: str) -> bool:
+    """BTCUSDT, ETHUSDC, 1000PEPEUSDT... Pares de forex/ouro (EURUSD, XAUUSD) ficam de fora."""
+    s = symbol.upper()
+    return any(s.endswith(q) and len(s) > len(q) for q in CRYPTO_QUOTES)
+
+
+def split_symbol(symbol: str) -> tuple[str, str]:
+    """EURUSD → (EUR, USD); BTCUSDT → (BTC, USDT); DOGEUSDT → (DOGE, USDT)."""
+    s = symbol.upper()
+    for q in CRYPTO_QUOTES:
+        if s.endswith(q) and len(s) > len(q):
+            return s[: -len(q)], q
+    return s[:3], s[3:6]
+
+
 @dataclass(frozen=True)
 class Candle:
     time: datetime  # abertura do candle, UTC
@@ -39,19 +58,27 @@ class SymbolSpec:
     # do MT5). Quando presente, o lote e o P&L usam este valor e não a tabela
     # aproximada de câmbio — conta em BRL/EUR e pares cruzados ficam corretos.
     tick_value: float | None = None
+    # "fx" (forex/ouro no MT5) ou "crypto" (perpétuo linear em USDT/USDC)
+    asset_class: str = "fx"
 
     @property
     def pip(self) -> float:
+        if self.asset_class == "crypto":
+            return self.tick_size or self.point  # cripto não tem pip: o buffer do stop é em ticks
         # 5/3 dígitos → pip = 10 points (mesma convenção do bot antigo)
         return self.point * 10 if self.digits in (3, 5) else self.point
 
     @property
     def base(self) -> str:
-        return self.symbol[:3].upper()
+        return split_symbol(self.symbol)[0]
 
     @property
     def quote(self) -> str:
-        return self.symbol[3:6].upper()
+        return split_symbol(self.symbol)[1]
+
+    def notional(self, volume: float, price: float) -> float:
+        """Valor nocional da posição na moeda de cotação (perpétuo linear: USDT)."""
+        return volume * self.contract_size * price
 
 
 @dataclass
@@ -111,6 +138,7 @@ class Position:
     signal_id: str = ""
     risk_amount: float = 0.0
     commission: float = 0.0  # comissão debitada na abertura (paper)
+    notional: float = 0.0    # valor nocional na abertura (usado na trava de alavancagem da cripto)
 
     @property
     def direction(self) -> int:

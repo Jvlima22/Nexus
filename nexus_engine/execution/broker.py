@@ -106,6 +106,7 @@ class PaperBroker:
             entry=entry, sl=s.sl, tp=s.tp, opened_at=self.now, initial_sl=s.sl,
             signal_id=s.id, risk_amount=intent.risk_amount,
             commission=round(self.commission_per_lot * intent.volume, 2),
+            notional=round(self.spec(s.symbol).notional(intent.volume, entry), 2),
         )
         self.balance -= pos.commission
         self._positions[pos.id] = pos

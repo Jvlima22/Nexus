@@ -6,11 +6,12 @@ conta. Usado por backtest e paper; o modo MT5 lê specs e candles do terminal.
 from __future__ import annotations
 
 import csv
+import math
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable
 
-from .models import Candle, SymbolSpec
+from .models import Candle, SymbolSpec, is_crypto_symbol
 
 # Specs aproximadas para paper/backtest (contrato padrão de FX e ouro). No modo
 # MT5 o engine usa symbol_info() do terminal, não esta tabela.
@@ -25,11 +26,36 @@ DEFAULT_SPECS: dict[str, dict] = {
 FALLBACK_USD_PER_UNIT = {
     "USD": 1.0, "EUR": 1.08, "GBP": 1.27, "JPY": 1 / 150, "CHF": 1 / 0.88,
     "AUD": 0.66, "NZD": 0.60, "CAD": 1 / 1.37, "XAU": 2400.0,
+    # stablecoins de liquidação dos perpétuos: tratadas como 1 USD
+    "USDT": 1.0, "USDC": 1.0,
 }
+
+
+def crypto_spec(symbol: str, tick_size: float = 0.01, volume_step: float = 0.001,
+                volume_min: float | None = None, volume_max: float = 1_000_000.0,
+                contract_size: float = 1.0, spread_ticks: float = 1.0) -> SymbolSpec:
+    """Spec de perpétuo linear (USDT/USDC). tick_value = tick × contrato, em USD."""
+    digits = max(0, -int(math.floor(math.log10(tick_size) + 1e-9))) if tick_size < 1 else 0
+    return SymbolSpec(
+        symbol=symbol.upper(), digits=digits, point=tick_size, tick_size=tick_size,
+        contract_size=contract_size, volume_min=volume_min or volume_step, volume_max=volume_max,
+        volume_step=volume_step, spread_points=spread_ticks, tick_value=tick_size * contract_size,
+        asset_class="crypto",
+    )
+
+
+def load_spec_file(path: str | Path) -> SymbolSpec:
+    """Spec salva pelo `export-crypto` (<SIMBOLO>_spec.json) para o backtest usar a regra real do contrato."""
+    import json
+
+    d = json.loads(Path(path).read_text(encoding="utf-8"))
+    return SymbolSpec(**d)
 
 
 def spec_for(symbol: str) -> SymbolSpec:
     symbol = symbol.upper()
+    if is_crypto_symbol(symbol):
+        return crypto_spec(symbol)  # genérica: o backtest prefere o <SIMBOLO>_spec.json do export
     base = DEFAULT_SPECS.get(symbol) or (_JPY if symbol.endswith("JPY") else _FX)
     return SymbolSpec(symbol=symbol, **base)
 

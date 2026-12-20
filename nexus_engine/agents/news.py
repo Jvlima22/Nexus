@@ -18,6 +18,7 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 
 from ..config import EngineConfig
+from ..models import split_symbol
 
 logger = logging.getLogger("nexus.news")
 
@@ -32,6 +33,15 @@ KEYWORDS = {
     "NZD": ["kiwi", "rbnz", "new zealand"],
     "CAD": ["loonie", "boc", "bank of canada", "canada", "oil"],
     "XAU": ["gold", "bullion", "safe haven", "safe-haven"],
+    # cripto: o código do ativo + nome + temas que movem o mercado inteiro
+    "BTC": ["bitcoin", "crypto", "etf", "sec", "stablecoin", "liquidation", "liquidations"],
+    "ETH": ["ethereum", "ether", "crypto", "etf", "sec", "stablecoin"],
+    "SOL": ["solana", "crypto"],
+    "XRP": ["ripple", "crypto", "sec"],
+    "DOGE": ["dogecoin", "crypto", "musk"],
+    "BNB": ["binance", "crypto"],
+    "USDT": ["tether", "stablecoin"],
+    "USDC": ["circle", "stablecoin"],
 }
 
 
@@ -52,7 +62,7 @@ class NewsAgent:
         self._cache: tuple[float, list[Headline]] = (0.0, [])
 
     def headlines_for(self, symbol: str, limit: int = 12) -> list[Headline]:
-        ccys = {symbol[:3].upper(), symbol[3:6].upper()}
+        ccys = set(split_symbol(symbol))
         terms = [c.lower() for c in ccys]
         for c in ccys:
             terms += KEYWORDS.get(c, [])
