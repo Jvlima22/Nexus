@@ -7,6 +7,9 @@ anthropic>=2.0
 # Dados e ordens do MetaTrader 5 — só Windows com o terminal instalado.
 MetaTrader5>=5.0.45; sys_platform == "win32"
 
+# Perpétuos de cripto (NEXUS_MARKET=crypto): REST + websocket (ccxt.pro vem junto).
+ccxt>=4.4
+
 # Opcional: espelhar trades/saldo no Supabase no modo mt5 (painel React).
 supabase>=2.11
 

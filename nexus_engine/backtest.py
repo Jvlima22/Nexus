@@ -19,11 +19,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .config import EngineConfig
-from .data import load_csv, resample, spec_for
+from .data import load_csv, load_spec_file, resample, spec_for
 from .engine import Engine, MarketView
 from .execution.broker import PaperBroker
 from .journal import Journal
-from .models import Candle
+from .models import Candle, SymbolSpec
 
 MIN_TRADES = 100
 MIN_EXPECTANCY_R = 0.05
@@ -43,9 +43,19 @@ def load_folder(folder: Path, symbols: list[str]) -> dict[str, list[Candle]]:
     return out
 
 
+def load_specs(folder: Path, symbols: list[str]) -> dict[str, SymbolSpec]:
+    """Specs reais salvas pelo `export-crypto` (<SIMBOLO>_spec.json), quando existirem."""
+    out = {}
+    for sym in symbols:
+        path = Path(folder) / f"{sym.upper()}_spec.json"
+        if path.is_file():
+            out[sym] = load_spec_file(path)
+    return out
+
+
 def run_backtest(cfg: EngineConfig, data: dict[str, list[Candle]],
                  start: datetime | None = None, end: datetime | None = None,
-                 journal_path: Path | None = None) -> dict:
+                 journal_path: Path | None = None, specs: dict[str, SymbolSpec] | None = None) -> dict:
     cfg = replace(cfg, mode="backtest", gate="off")
     broker = PaperBroker(cfg.paper_initial_balance, cfg.commission_per_lot)
     journal = Journal(journal_path)
@@ -57,7 +67,7 @@ def run_backtest(cfg: EngineConfig, data: dict[str, list[Candle]],
     h4_ends = {s: [c.time + timedelta(hours=4) for c in cs] for s, cs in h4.items()}
     idx = {s: {c.time: i for i, c in enumerate(cs)} for s, cs in h1.items()}
     for s in h1:
-        broker.set_spec(spec_for(s))
+        broker.set_spec((specs or {}).get(s) or spec_for(s))
 
     timeline = sorted({t for ts in h1_times.values() for t in ts})
     if start:

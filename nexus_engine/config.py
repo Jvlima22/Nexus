@@ -11,6 +11,10 @@ Segurança por padrão:
     positiva) — ver validation.py. NEXUS_SKIP_VALIDATION=true pula essa trava.
   * Risco por operação tem teto rígido de 2% (HARD_MAX_RISK_PCT): um valor maior
     no .env é rebaixado para 2%.
+  * Cripto (NEXUS_MARKET=crypto): paper continua o padrão. NEXUS_MODE=crypto manda
+    ordens à corretora só com NEXUS_CRYPTO_ENABLED=true, e na TESTNET por padrão.
+    Conta real exige NEXUS_CRYPTO_TESTNET=false **e** NEXUS_ALLOW_REAL_ACCOUNT=true,
+    além do backtest aprovado. Alavancagem tem teto rígido de 3x (HARD_MAX_LEVERAGE).
 """
 from __future__ import annotations
 
@@ -23,11 +27,14 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 HARD_MAX_RISK_PCT = 0.02          # teto inegociável por operação (CLAUDE.md)
 HARD_MAX_POSITIONS = 5            # teto inegociável de posições simultâneas
 HARD_MAX_DAILY_LOSS_PCT = 0.06    # teto inegociável da trava diária
+HARD_MAX_LEVERAGE = 3.0           # teto inegociável de alavancagem (nocional ÷ patrimônio) na cripto
 
 DEFAULT_SYMBOLS = (
     "EURUSD,GBPUSD,USDJPY,USDCHF,AUDUSD,NZDUSD,USDCAD,EURJPY,GBPJPY,XAUUSD"
 )
-VALID_MODES = ("backtest", "paper", "mt5")
+DEFAULT_CRYPTO_SYMBOLS = "BTCUSDT,ETHUSDT,SOLUSDT,XRPUSDT,DOGEUSDT"
+VALID_MODES = ("backtest", "paper", "mt5", "crypto")
+VALID_MARKETS = ("fx", "crypto")
 
 
 def load_dotenv(path: Path) -> None:
@@ -74,6 +81,7 @@ def _int(name: str, default: int) -> int:
 @dataclass
 class EngineConfig:
     mode: str = "paper"
+    market: str = "fx"                  # fx (MT5) | crypto (perpétuos via ccxt)
     symbols: list[str] = field(default_factory=lambda: DEFAULT_SYMBOLS.split(","))
 
     # ── Risco (regras do ordem_segura: SL obrigatório, lote por risco, 2 posições,
@@ -115,6 +123,15 @@ class EngineConfig:
     magic: int = 20261220
     poll_interval_s: int = 300
 
+    # ── Cripto (perpétuos lineares via ccxt) ──
+    crypto_exchange: str = "bybit"          # qualquer id do ccxt com perpétuos; bybit tem testnet completa
+    crypto_enabled: bool = False            # ordens na corretora só com true (modo crypto)
+    crypto_testnet: bool = True             # false = conta real (exige também allow_real_account)
+    crypto_leverage: float = 2.0            # teto rígido HARD_MAX_LEVERAGE
+    crypto_margin_mode: str = "isolated"    # isolated | cross
+    crypto_max_funding_rate: float = 0.0005  # 0,05% por período contra a posição = veto
+    crypto_stream: bool = True              # websocket (ccxt.pro) para preço, livro e candles
+
     # ── Paper / backtest ──
     paper_initial_balance: float = 10_000.0
     commission_per_lot: float = 0.0
@@ -124,6 +141,17 @@ class EngineConfig:
     def __post_init__(self) -> None:
         if self.mode not in VALID_MODES:
             raise ValueError(f"NEXUS_MODE inválido: {self.mode!r} (use {', '.join(VALID_MODES)})")
+        if self.mode == "crypto":
+            self.market = "crypto"
+        if self.market not in VALID_MARKETS:
+            raise ValueError(f"NEXUS_MARKET inválido: {self.market!r} (use fx ou crypto)")
+        if self.mode == "mt5" and self.market != "fx":
+            raise ValueError("NEXUS_MODE=mt5 só funciona com NEXUS_MARKET=fx")
+        self.crypto_leverage = max(1.0, min(self.crypto_leverage, HARD_MAX_LEVERAGE))
+        self.crypto_max_funding_rate = max(0.0, self.crypto_max_funding_rate)
+        if self.crypto_margin_mode not in ("isolated", "cross"):
+            raise ValueError("NEXUS_CRYPTO_MARGIN_MODE deve ser 'isolated' ou 'cross'")
+        self.crypto_exchange = self.crypto_exchange.strip().lower()
         # Tetos rígidos: o .env não consegue afrouxar.
         self.risk_per_trade_pct = max(0.0, min(self.risk_per_trade_pct, HARD_MAX_RISK_PCT))
         self.max_positions = max(1, min(self.max_positions, HARD_MAX_POSITIONS))
@@ -134,7 +162,22 @@ class EngineConfig:
         if self.gate not in ("claude", "off"):
             raise ValueError("NEXUS_GATE deve ser 'claude' ou 'off'")
         self.symbols = [s.strip().upper() for s in self.symbols if s.strip()]
+        if self.market == "crypto":
+            from .models import is_crypto_symbol  # noqa: PLC0415
+
+            if self.symbols == DEFAULT_SYMBOLS.split(","):
+                self.symbols = DEFAULT_CRYPTO_SYMBOLS.split(",")
+
+            wrong = [s for s in self.symbols if not is_crypto_symbol(s)]
+            if wrong:
+                raise ValueError(f"NEXUS_MARKET=crypto com símbolos de forex: {', '.join(wrong)} "
+                                 "(use pares como BTCUSDT,ETHUSDT em NEXUS_SYMBOLS)")
         self.runtime_dir = Path(self.runtime_dir)
+
+    @property
+    def crypto_book_path(self) -> Path:
+        net = "testnet" if self.crypto_testnet else "mainnet"
+        return self.runtime_dir / f"crypto-book-{self.crypto_exchange}-{net}.json"
 
     @property
     def journal_path(self) -> Path:
@@ -155,9 +198,13 @@ class EngineConfig:
     @classmethod
     def from_env(cls, **overrides) -> "EngineConfig":
         load_dotenv(REPO_ROOT / ".env")
+        mode = _env("NEXUS_MODE", "paper").lower()
+        market = "crypto" if mode == "crypto" else _env("NEXUS_MARKET", "fx").lower()
+        crypto = market == "crypto"
         values = dict(
-            mode=_env("NEXUS_MODE", "paper").lower(),
-            symbols=_env("NEXUS_SYMBOLS", DEFAULT_SYMBOLS).split(","),
+            mode=mode,
+            market=market,
+            symbols=_env("NEXUS_SYMBOLS", DEFAULT_CRYPTO_SYMBOLS if crypto else DEFAULT_SYMBOLS).split(","),
             risk_per_trade_pct=_float("NEXUS_RISK_PER_TRADE_PCT", 0.01),
             max_positions=_int("NEXUS_MAX_POSITIONS", 2),
             max_currency_exposure=_int("NEXUS_MAX_CURRENCY_EXPOSURE", 1),
@@ -182,7 +229,14 @@ class EngineConfig:
             allow_real_account=_bool("NEXUS_ALLOW_REAL_ACCOUNT", False),
             skip_validation=_bool("NEXUS_SKIP_VALIDATION", False),
             magic=_int("NEXUS_MAGIC", 20261220),
-            poll_interval_s=_int("NEXUS_POLL_INTERVAL_S", 300),
+            poll_interval_s=_int("NEXUS_POLL_INTERVAL_S", 15 if crypto else 300),
+            crypto_exchange=_env("NEXUS_CRYPTO_EXCHANGE", "bybit"),
+            crypto_enabled=_bool("NEXUS_CRYPTO_ENABLED", False),
+            crypto_testnet=_bool("NEXUS_CRYPTO_TESTNET", True),
+            crypto_leverage=_float("NEXUS_CRYPTO_LEVERAGE", 2.0),
+            crypto_margin_mode=_env("NEXUS_CRYPTO_MARGIN_MODE", "isolated").lower(),
+            crypto_max_funding_rate=_float("NEXUS_CRYPTO_MAX_FUNDING_RATE", 0.0005),
+            crypto_stream=_bool("NEXUS_CRYPTO_STREAM", True),
             paper_initial_balance=_float("NEXUS_PAPER_BALANCE", 10_000.0),
             commission_per_lot=_float("NEXUS_COMMISSION_PER_LOT", 0.0),
             runtime_dir=Path(_env("NEXUS_RUNTIME_DIR", str(REPO_ROOT / "runtime"))),
@@ -207,3 +261,26 @@ class Mt5Credentials:
         if not (login and password and server):
             return None
         return cls(int(login), password, server)
+
+
+@dataclass(frozen=True)
+class CryptoCredentials:
+    """Chave de API da corretora de cripto — só do ambiente, nunca do código.
+
+    Use uma chave SEM permissão de saque e, de preferência, numa subconta só do robô.
+    """
+
+    api_key: str
+    secret: str
+    password: str = ""  # algumas corretoras (OKX, Bitget) pedem passphrase
+
+    @classmethod
+    def from_env(cls) -> "CryptoCredentials | None":
+        key = os.environ.get("CRYPTO_API_KEY", "").strip()
+        secret = os.environ.get("CRYPTO_API_SECRET", "").strip()
+        if not (key and secret):
+            return None
+        return cls(key, secret, os.environ.get("CRYPTO_API_PASSWORD", "").strip())
+
+    def __repr__(self) -> str:  # nunca imprime a chave em log
+        return "CryptoCredentials(api_key=***, secret=***)"

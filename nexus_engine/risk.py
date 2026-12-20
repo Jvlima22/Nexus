@@ -19,6 +19,8 @@ Regras (todas precisam passar):
   DAILY_LOSS_HALT   perda do dia (realizada + flutuante) atingiu o teto
   LOSS_STREAK       stops seguidos atingiram o limite
   MARGIN_LOW        margin level abaixo do mínimo
+  LEVERAGE_EXCEEDED (cripto) nocional total passaria da alavancagem máxima × patrimônio
+  FUNDING_ADVERSE   (cripto) funding contra a posição acima do limite por período
   GATE_NOT_APPROVED Claude Gate não aprovou (só na checagem do Executor)
 """
 from __future__ import annotations
@@ -29,7 +31,8 @@ from datetime import date
 
 from .config import EngineConfig
 from .data import loss_per_lot
-from .models import Account, ClosedTrade, OrderIntent, Position, Signal, SymbolSpec
+from .models import (Account, ClosedTrade, OrderIntent, Position, Signal, SymbolSpec, is_crypto_symbol,
+                     split_symbol)
 
 EPS = 1e-9
 
@@ -123,6 +126,10 @@ class SizerAgent:
         steps = math.floor(raw / spec.volume_step + EPS)
         volume = round(steps * spec.volume_step, 8)
         volume = min(volume, spec.volume_max)
+        if spec.asset_class == "crypto" and signal.entry > 0:
+            # alavancagem baixa: o nocional de uma posição nunca passa de banca × alavancagem
+            cap = balance * self.cfg.crypto_leverage / spec.notional(1.0, signal.entry)
+            volume = min(volume, round(math.floor(cap / spec.volume_step + EPS) * spec.volume_step, 8))
         if volume < spec.volume_min - EPS:
             return 0.0, 0.0, (
                 f"lote mínimo {spec.volume_min} arriscaria {spec.volume_min * per_lot:.2f}, "
@@ -133,7 +140,7 @@ class SizerAgent:
 
 def currency_exposure(symbol: str, side: str) -> dict[str, int]:
     """Comprar EURUSD = +EUR e -USD. Vender inverte. XAUUSD trata XAU como moeda."""
-    base, quote = symbol[:3].upper(), symbol[3:6].upper()
+    base, quote = split_symbol(symbol)
     sign = 1 if side == "BUY" else -1
     return {base: sign, quote: -sign}
 
@@ -207,7 +214,30 @@ class RiskLimits:
         if account.margin_level and account.margin_level < cfg.min_margin_level_pct:
             v.append(Violation("MARGIN_LOW", f"margin level {account.margin_level:.0f}%"))
 
+        if spec.asset_class == "crypto":
+            v += self._crypto_checks(intent, spec, account, positions)
+
         if require_gate and not (intent.gate and intent.gate.approved):
             reason = intent.gate.reason if intent.gate else "sem decisão do gate"
             v.append(Violation("GATE_NOT_APPROVED", reason))
+        return v
+
+    def _crypto_checks(self, intent: OrderIntent, spec: SymbolSpec, account: Account,
+                       positions: list[Position]) -> list[Violation]:
+        cfg, s = self.cfg, intent.signal
+        v: list[Violation] = []
+        price = intent.limit_price or s.entry
+        new = spec.notional(intent.volume, price)
+        open_notional = sum(p.notional or p.volume * p.entry for p in positions if is_crypto_symbol(p.symbol))
+        base = min(account.balance, account.equity) if account.equity > 0 else account.balance
+        cap = base * cfg.crypto_leverage
+        if new + open_notional > cap * 1.0001:
+            v.append(Violation("LEVERAGE_EXCEEDED",
+                               f"nocional {new + open_notional:.2f} > {cfg.crypto_leverage:g}x de {base:.2f}"))
+        rate = s.context.get("funding_rate")
+        if rate is not None:
+            paid = rate if s.side == "BUY" else -rate  # funding positivo: comprado paga, vendido recebe
+            if paid > cfg.crypto_max_funding_rate:
+                v.append(Violation("FUNDING_ADVERSE",
+                                   f"funding {rate:+.4%} por período contra {s.side} (máx. {cfg.crypto_max_funding_rate:.4%})"))
         return v

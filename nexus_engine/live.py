@@ -1,6 +1,8 @@
 """
-Laço ao vivo: `paper` (padrão — dados do MT5, ordens na conta simulada) ou
-`mt5` (ordens na conta MT5, atrás das travas de validation.py).
+Laço ao vivo: `paper` (padrão — ordens na conta simulada), `mt5` (ordens na conta
+MT5) ou `crypto` (ordens na corretora de perpétuos, testnet por padrão), os dois
+últimos atrás das travas de validation.py. O feed vem do MT5 (NEXUS_MARKET=fx) ou
+da corretora de cripto via ccxt (NEXUS_MARKET=crypto), com websocket de cotação.
 
 A cada NEXUS_POLL_INTERVAL_S: atualiza preços e stops do paper, e quando fecha
 um candle H1 novo roda um ciclo completo do Engine. O estado (risco do dia e
@@ -16,23 +18,36 @@ import time
 from dataclasses import replace
 from datetime import datetime, timezone
 
-from .config import REPO_ROOT, EngineConfig
+from .config import REPO_ROOT, CryptoCredentials, EngineConfig
 from .engine import Engine, MarketView
 from .execution.broker import BrokerError, PaperBroker
+from .execution.crypto import CryptoBroker, CryptoFeed, CryptoSession
 from .execution.mt5 import Mt5Broker, Mt5Feed, Mt5Session
 from .journal import Journal
 from .models import Candle
 from .risk import RiskState
 from .sinks import SupabaseSink
-from .validation import assert_mt5_allowed
+from .validation import assert_live_allowed
 
 logger = logging.getLogger("nexus.live")
 
 
-def build(cfg: EngineConfig) -> tuple[Engine, Mt5Feed]:
+def build(cfg: EngineConfig) -> tuple[Engine, Mt5Feed | CryptoFeed]:
     if cfg.mode == "backtest":
         raise ValueError("Use `python -m nexus_engine backtest` para o modo backtest.")
-    report = assert_mt5_allowed(cfg)
+    report = assert_live_allowed(cfg)
+    if cfg.market == "crypto":
+        session = CryptoSession(cfg, credentials=CryptoCredentials.from_env() if cfg.mode == "crypto" else None)
+        feed = CryptoFeed(session)
+        if cfg.mode == "crypto":
+            broker = CryptoBroker(cfg, session, feed)  # recusa sem chave ou rede real sem liberação
+            logger.warning("MODO CRYPTO: ordens vão para %s %s.", session.exchange_id,
+                           "TESTNET" if session.testnet else "CONTA REAL")
+        else:
+            broker = PaperBroker(cfg.paper_initial_balance, cfg.commission_per_lot,
+                                 book_path=cfg.paper_book_path)
+        feed.start_stream(cfg.symbols)
+        return _assemble(cfg, broker), feed
     session = Mt5Session(cfg)
     feed = Mt5Feed(session)
     if cfg.mode == "mt5":
@@ -42,7 +57,10 @@ def build(cfg: EngineConfig) -> tuple[Engine, Mt5Feed]:
             logger.info("Backtest que liberou o modo: %s", report.get("verdict"))
     else:
         broker = PaperBroker(cfg.paper_initial_balance, cfg.commission_per_lot, book_path=cfg.paper_book_path)
+    return _assemble(cfg, broker), feed
 
+
+def _assemble(cfg: EngineConfig, broker) -> Engine:
     state, pos_meta, paper_bars, saved = RiskState(), {}, {}, {}
     if cfg.state_path.is_file():
         saved = json.loads(cfg.state_path.read_text(encoding="utf-8"))
@@ -57,17 +75,18 @@ def build(cfg: EngineConfig) -> tuple[Engine, Mt5Feed]:
     if saved:
         engine.pending_closes = {k: datetime.fromisoformat(v)
                                  for k, v in saved.get("pending_closes", {}).items()}
-    return engine, feed
+    return engine
 
 
-def fetch_market(cfg: EngineConfig, feed: Mt5Feed, journal: Journal | None = None) -> dict[str, MarketView]:
+def fetch_market(cfg: EngineConfig, feed: Mt5Feed | CryptoFeed, journal: Journal | None = None) -> dict[str, MarketView]:
     market, failures = {}, []
     # O paper é em USD. O tick_value do MT5 vem na moeda da conta do terminal: só
     # serve ao paper se ela for USD; senão o paper usa a tabela aproximada.
     keep_tick_value = cfg.mode != "paper"
     if not keep_tick_value:
         try:
-            keep_tick_value = feed.account_currency().upper() == "USD"
+            # perpétuo linear liquida em stablecoin: o valor do tick já está em ~USD
+            keep_tick_value = feed.account_currency().upper() in ("USD", "USDT", "USDC")
         except (BrokerError, AttributeError):
             keep_tick_value = False
     for sym in cfg.symbols:
@@ -81,10 +100,11 @@ def fetch_market(cfg: EngineConfig, feed: Mt5Feed, journal: Journal | None = Non
         except BrokerError as exc:
             failures.append(f"{sym}: {exc}")
             continue
+        funding = feed.funding_rate(sym) if hasattr(feed, "funding_rate") else None
         if len(h1) >= 50 and len(h4) >= 55:
-            market[sym] = MarketView(h4=h4, h1=h1, spec=spec, bid=bid, ask=ask)
+            market[sym] = MarketView(h4=h4, h1=h1, spec=spec, bid=bid, ask=ask, funding_rate=funding)
     if failures and journal is not None:
-        journal.event("scanner", "error", f"{len(failures)} símbolo(s) sem dados do MT5: {failures[0]}",
+        journal.event("scanner", "error", f"{len(failures)} símbolo(s) sem dados ({feed.name}): {failures[0]}",
                       failures=failures)
     return market
 
@@ -112,6 +132,14 @@ def run(cfg: EngineConfig, once: bool = False) -> None:
     """Laço ao vivo. Com `once`, roda um ciclo e levanta a exceção se ele falhar
     (o agendador do Windows vê o código de saída e tenta de novo)."""
     engine, feed = build(cfg)
+    try:
+        _loop(cfg, engine, feed, once)
+    finally:
+        if hasattr(feed, "stop_stream"):
+            feed.stop_stream()
+
+
+def _loop(cfg: EngineConfig, engine: Engine, feed, once: bool) -> None:
     last_cycle_bar: datetime | None = None
     while True:
         now = datetime.now(timezone.utc)
@@ -121,7 +149,7 @@ def run(cfg: EngineConfig, once: bool = False) -> None:
                 _update_paper(engine.broker, market, engine.paper_bars, now)
             newest = max((v.h1[-1].time for v in market.values()), default=None)
             if once and newest is None:
-                raise BrokerError("nenhum símbolo com dados do MT5")
+                raise BrokerError(f"nenhum símbolo com dados ({feed.name})")
             if newest and (once or newest != last_cycle_bar):
                 summary = engine.cycle(now, market)
                 last_cycle_bar = newest

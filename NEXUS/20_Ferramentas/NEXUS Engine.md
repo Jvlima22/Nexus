@@ -20,7 +20,7 @@ Backtest da estratégia EMA20/50 H4 + EMA20 H1, paper trading com dados do MT5 e
 depois de validado, execução na conta MT5.
 
 ## Como acessar
-- CLI: `python -m nexus_engine backtest|run|dashboard|export-mt5|gate-test|reset-risk`
+- CLI: `python -m nexus_engine backtest|run|dashboard|export-mt5|export-crypto|crypto-check|gate-test|reset-risk`
 - Painel: http://127.0.0.1:8765 (só leitura)
 - Auth: MT5 em `MT5_LOGIN`/`MT5_PASSWORD`/`MT5_SERVER` no `.env`; Claude via `ant auth login` ou `ANTHROPIC_API_KEY`
 
@@ -36,6 +36,7 @@ python -m nexus_engine dashboard
 - `NEXUS_MODE=mt5` não liga sozinho: precisa `NEXUS_MT5_ENABLED=true` e backtest aprovado.
 - O gate falha fechado: sem credencial da Anthropic, todo sinal é vetado.
 - Estado e relatórios ficam em `runtime/` (fora do git).
+- Cripto: `NEXUS_MARKET=crypto` (paper com preço real) ou `NEXUS_MODE=crypto` + `NEXUS_CRYPTO_ENABLED=true` (testnet). Ver [[ccxt]] e [[2026-12-20 Conector de perpetuos de cripto via ccxt]].
 
 ## Alternativas consideradas
 - Ver [[2026-12-20 NEXUS Engine - arquitetura de agentes com Claude Gate]].

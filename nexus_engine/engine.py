@@ -38,6 +38,7 @@ class MarketView:
     spec: SymbolSpec
     bid: float
     ask: float
+    funding_rate: float | None = None  # perpétuos de cripto: taxa do período atual (0.0001 = 0,01%)
 
 
 class Engine:
@@ -84,8 +85,11 @@ class Engine:
         self.equity_curve = self.equity_curve[-3000:]
 
         if market_closed(now):
-            self.journal.event("scanner", "idle", "mercado fechado (fim de semana)")
-            return self._summary()
+            # forex/ouro fecham no fim de semana; cripto opera 24/7
+            market = {s: m for s, m in market.items() if m.spec.asset_class == "crypto"}
+            if not market:
+                self.journal.event("scanner", "idle", "mercado fechado (fim de semana)")
+                return self._summary()
         if len(positions) >= self.cfg.max_positions:
             return self._summary()
         if self.pending_closes:
@@ -112,6 +116,8 @@ class Engine:
             if signal is None:
                 self.journal.event("signals", "skip", f"{r.symbol}: {why}")
                 continue
+            if view.funding_rate is not None:
+                signal.context["funding_rate"] = view.funding_rate
             self.counters["signals"] += 1
             self.journal.event("signals", "signal",
                                f"{signal.side} {signal.symbol} entrada {signal.entry} SL {signal.sl} "
