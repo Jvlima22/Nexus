@@ -47,3 +47,8 @@ _opensquad
 # Day Trader Skill runtime files
 trader/state/
 trader/*.tmp
+
+# NEXUS Engine — estado local, journal e relatórios (não versionar)
+runtime/
+__pycache__/
+*.pyc

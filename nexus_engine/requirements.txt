@@ -1,0 +1,14 @@
+# NEXUS Engine — dependências
+# O núcleo roda só com a biblioteca padrão do Python 3.11+.
+
+# Claude Gate (aprovar/vetar sinais). Sem ele, o gate veta tudo (falha fechada).
+anthropic>=2.0
+
+# Dados e ordens do MetaTrader 5 — só Windows com o terminal instalado.
+MetaTrader5>=5.0.45; sys_platform == "win32"
+
+# Opcional: espelhar trades/saldo no Supabase no modo mt5 (painel React).
+supabase>=2.11
+
+# Testes
+pytest>=8
